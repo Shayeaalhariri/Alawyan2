@@ -1,11 +1,19 @@
 import React, { useState } from 'react';
 import { signOut, type User } from 'firebase/auth';
-import { Loader2, LogOut, MapPin, Phone, User as UserIcon } from 'lucide-react';
+import { CreditCard, Loader2, LogOut, MapPin, Phone, User as UserIcon } from 'lucide-react';
 import { auth } from '../lib/firebase';
 import { createUserProfile, extractPhoneFromAuthEmail } from '../services/userService';
 import type { UserProfile } from '../types';
 import { BrandLogo } from './BrandLogo';
 import { captureAndSaveRegistrationLocation } from '../features/user-location-registry';
+import {
+  checkNationalIdAvailability,
+  createPendingVerificationRequest,
+  NATIONAL_ID_HELPER_TEXT_AR,
+  NATIONAL_ID_LIMITS,
+  sanitizeNationalIdInput,
+  validateOptionalNationalId,
+} from '../features/manual-verification';
 
 interface OnboardingFormProps {
   firebaseUser: User;
@@ -24,6 +32,7 @@ export const OnboardingForm: React.FC<OnboardingFormProps> = ({
 
   const [fullName, setFullName] = useState(firebaseUser.displayName || '');
   const [phone, setPhone] = useState(initialPhone);
+  const [nationalId, setNationalId] = useState('');
   const [address, setAddress] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -31,8 +40,24 @@ export const OnboardingForm: React.FC<OnboardingFormProps> = ({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
+
+    const cleanNationalId = sanitizeNationalIdInput(nationalId);
+    const idValidationErr = validateOptionalNationalId(cleanNationalId);
+    if (idValidationErr) {
+      setErrorMsg(idValidationErr);
+      return;
+    }
+
     setSubmitting(true);
     try {
+      if (cleanNationalId) {
+        const idCheck = await checkNationalIdAvailability(cleanNationalId, firebaseUser.uid);
+        if (!idCheck.available) {
+          setErrorMsg(idCheck.reason || 'رقم البطاقة الشخصية مسجّل بالفعل.');
+          return;
+        }
+      }
+
       const profile = await createUserProfile({
         uid: firebaseUser.uid,
         fullName,
@@ -42,6 +67,7 @@ export const OnboardingForm: React.FC<OnboardingFormProps> = ({
         authProvider: isPhoneAuth ? 'phone' : 'google',
         phoneVerified: isLegacyPhoneAuth && Boolean(firebaseUser.phoneNumber),
       });
+      await createPendingVerificationRequest(profile, cleanNationalId);
       void captureAndSaveRegistrationLocation(profile);
       onCompleted(profile);
     } catch (err) {
@@ -120,6 +146,28 @@ export const OnboardingForm: React.FC<OnboardingFormProps> = ({
             </div>
             <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
               لكل رقم هاتف حساب واحد فقط داخل المنصة؛ لا يُسمح بتسجيل أكثر من حساب بنفس الرقم.
+            </p>
+          </div>
+
+          <div>
+            <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+              رقم البطاقة الشخصية (اختياري)
+            </label>
+            <div className="relative">
+              <CreditCard className="h-4 w-4 text-slate-400 absolute right-3.5 top-3.5" />
+              <input
+                type="text"
+                inputMode="numeric"
+                dir="ltr"
+                maxLength={NATIONAL_ID_LIMITS.MAX_LEN}
+                placeholder="مثال: 01012345678"
+                value={nationalId}
+                onChange={(e) => setNationalId(sanitizeNationalIdInput(e.target.value))}
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 pr-10 pl-4 py-3 text-sm text-slate-900 dark:text-white font-mono-tabular focus:outline-none focus:ring-2 focus:ring-teal-600 min-h-[46px]"
+              />
+            </div>
+            <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+              {NATIONAL_ID_HELPER_TEXT_AR}
             </p>
           </div>
 

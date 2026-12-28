@@ -33,11 +33,15 @@ import {
 } from '../types';
 import { AdminNoteComposerModal } from '../features/admin-notes';
 import { UserRegistrationLocationModal } from '../features/user-location-registry';
+import {
+  AdminVerificationRequestsSection,
+  fetchVerificationRequestsForAdmin,
+} from '../features/manual-verification';
 
 interface AdminUserManagementProps {
   currentUser: UserProfile;
   isOnline: boolean;
-  initialTab?: 'users' | 'moderators';
+  initialTab?: 'users' | 'moderators' | 'pending_verifications';
 }
 
 export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
@@ -46,7 +50,10 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
   initialTab = 'users',
 }) => {
   const isSuperAdmin = currentUser.role === 'super_admin';
-  const [activeTab, setActiveTab] = useState<'users' | 'moderators'>(initialTab);
+  const [activeTab, setActiveTab] = useState<'users' | 'moderators' | 'pending_verifications'>(
+    initialTab
+  );
+  const [pendingVerificationsCount, setPendingVerificationsCount] = useState(0);
   const [users, setUsers] = useState<UserProfile[]>([]);
   const [moderators, setModerators] = useState<ModeratorRecord[]>([]);
   const [loading, setLoading] = useState(true);
@@ -88,12 +95,16 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
     setLoading(true);
     setErrorMsg(null);
     try {
-      const [usersList, modsList] = await Promise.all([
+      const [usersList, modsList, pendingReqs] = await Promise.all([
         fetchAllUsers(),
         isSuperAdmin && isOnline ? fetchModerators() : Promise.resolve([]),
+        isOnline
+          ? fetchVerificationRequestsForAdmin('pending').catch(() => [])
+          : Promise.resolve([]),
       ]);
       setUsers(usersList);
       setModerators(modsList);
+      setPendingVerificationsCount(pendingReqs.length);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'تعذر تحميل قائمة المستخدمين.');
     } finally {
@@ -278,23 +289,41 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
 
       {/* Header & Tabs */}
       <div className="flex flex-wrap items-center justify-between gap-4">
-        {isSuperAdmin ? (
-          <div className="inline-flex items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-800 rounded-2xl">
-            <button
-              type="button"
-              onClick={() => setActiveTab('users')}
-              className={`min-h-[40px] px-4 py-2 text-xs font-bold rounded-xl transition-colors whitespace-nowrap ${
-                activeTab === 'users'
-                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-              }`}
-            >
-              جميع المستخدمين ({users.length})
-            </button>
+        <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-800 rounded-2xl">
+          <button
+            type="button"
+            onClick={() => setActiveTab('users')}
+            className={`min-h-[40px] px-4 py-2 text-xs font-bold rounded-xl transition-colors whitespace-nowrap cursor-pointer ${
+              activeTab === 'users'
+                ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            جميع المستخدمين ({users.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('pending_verifications')}
+            className={`min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold rounded-xl transition-colors whitespace-nowrap cursor-pointer ${
+              activeTab === 'pending_verifications'
+                ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            <span>طلبات التسجيل الجديدة</span>
+            {pendingVerificationsCount > 0 ? (
+              <span className="inline-flex min-w-[20px] h-5 items-center justify-center rounded-full bg-amber-500 px-1.5 text-[10px] font-extrabold text-white">
+                {pendingVerificationsCount}
+              </span>
+            ) : (
+              <span>(0)</span>
+            )}
+          </button>
+          {isSuperAdmin && (
             <button
               type="button"
               onClick={() => setActiveTab('moderators')}
-              className={`min-h-[40px] px-4 py-2 text-xs font-bold rounded-xl transition-colors whitespace-nowrap ${
+              className={`min-h-[40px] px-4 py-2 text-xs font-bold rounded-xl transition-colors whitespace-nowrap cursor-pointer ${
                 activeTab === 'moderators'
                   ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
@@ -302,12 +331,8 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
             >
               المشرفون والصلاحيات ({moderators.length})
             </button>
-          </div>
-        ) : (
-          <h2 className="text-lg font-extrabold text-slate-900 dark:text-white">
-            سجل المستخدمين المسجلين
-          </h2>
-        )}
+          )}
+        </div>
 
         <button
           type="button"
@@ -332,7 +357,13 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
         </div>
       )}
 
-      {activeTab === 'users' ? (
+      {activeTab === 'pending_verifications' ? (
+        <AdminVerificationRequestsSection
+          currentUser={currentUser}
+          isOnline={isOnline}
+          onPendingCountChange={setPendingVerificationsCount}
+        />
+      ) : activeTab === 'users' ? (
         <div className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
           {/* Filters */}
           <div className="p-4 border-b border-slate-100 dark:border-slate-800 flex flex-col md:flex-row gap-3">

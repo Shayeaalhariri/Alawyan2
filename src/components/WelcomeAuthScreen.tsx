@@ -12,6 +12,7 @@ import {
   CheckCircle2,
   CloudOff,
   Copy,
+  CreditCard,
   ExternalLink,
   Eye,
   EyeOff,
@@ -29,6 +30,14 @@ import {
 } from 'lucide-react';
 import adenHeroImg from '../assets/images/aden_transit_hero_1797395134091.jpg';
 import { captureAndSaveRegistrationLocation } from '../features/user-location-registry';
+import {
+  checkNationalIdAvailability,
+  createPendingVerificationRequest,
+  NATIONAL_ID_HELPER_TEXT_AR,
+  NATIONAL_ID_LIMITS,
+  sanitizeNationalIdInput,
+  validateOptionalNationalId,
+} from '../features/manual-verification';
 import {
   auth,
   firebaseConfig,
@@ -75,6 +84,7 @@ export const WelcomeAuthScreen: React.FC<WelcomeAuthScreenProps> = ({
 
   const [phoneInput, setPhoneInput] = useState('');
   const [nameInput, setNameInput] = useState('');
+  const [nationalIdInput, setNationalIdInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
   const [confirmPasswordInput, setConfirmPasswordInput] = useState('');
   const [recoveryEmailInput, setRecoveryEmailInput] = useState('');
@@ -178,10 +188,18 @@ export const WelcomeAuthScreen: React.FC<WelcomeAuthScreenProps> = ({
       return;
     }
 
+    const cleanNationalId =
+      phoneMode === 'register' ? sanitizeNationalIdInput(nationalIdInput) : '';
+
     if (phoneMode === 'register') {
       const cleanName = sanitizeString(nameInput, VALIDATION_LIMITS.NAME_MAX);
       if (cleanName.length < VALIDATION_LIMITS.NAME_MIN) {
         setErrorMsg(`يرجى إدخال الاسم الكامل (${VALIDATION_LIMITS.NAME_MIN} أحرف على الأقل).`);
+        return;
+      }
+      const idValidationErr = validateOptionalNationalId(cleanNationalId);
+      if (idValidationErr) {
+        setErrorMsg(idValidationErr);
         return;
       }
       if (passwordInput !== confirmPasswordInput) {
@@ -195,6 +213,13 @@ export const WelcomeAuthScreen: React.FC<WelcomeAuthScreenProps> = ({
 
     try {
       if (phoneMode === 'register') {
+        if (cleanNationalId) {
+          const idCheck = await checkNationalIdAvailability(cleanNationalId);
+          if (!idCheck.available) {
+            setErrorMsg(idCheck.reason || 'رقم البطاقة الشخصية مسجّل بالفعل.');
+            return;
+          }
+        }
         const cleanName = sanitizeString(nameInput, VALIDATION_LIMITS.NAME_MAX);
         onPhoneRegistrationPendingChange?.(true);
         try {
@@ -211,6 +236,7 @@ export const WelcomeAuthScreen: React.FC<WelcomeAuthScreenProps> = ({
               authProvider: 'phone',
               phoneVerified: false,
             });
+            await createPendingVerificationRequest(createdProfile, cleanNationalId);
             void captureAndSaveRegistrationLocation(createdProfile);
             onDirectLoginSuccess(createdProfile);
           } catch (profileErr: unknown) {
@@ -641,25 +667,51 @@ export const WelcomeAuthScreen: React.FC<WelcomeAuthScreenProps> = ({
                     </div>
 
                     {phoneMode === 'register' && (
-                      <div>
-                        <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-                          الاسم الكامل *
-                        </label>
-                        <div className="relative">
-                          <UserIcon className="h-4 w-4 text-slate-400 absolute right-3.5 top-3.5" />
-                          <input
-                            type="text"
-                            required
-                            minLength={VALIDATION_LIMITS.NAME_MIN}
-                            maxLength={VALIDATION_LIMITS.NAME_MAX}
-                            autoComplete="name"
-                            placeholder="مثال: أحمد محمد علي"
-                            value={nameInput}
-                            onChange={(e) => setNameInput(e.target.value)}
-                            className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 pr-10 pl-4 py-3 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-teal-600 min-h-[46px]"
-                          />
+                      <>
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                            الاسم الكامل *
+                          </label>
+                          <div className="relative">
+                            <UserIcon className="h-4 w-4 text-slate-400 absolute right-3.5 top-3.5" />
+                            <input
+                              type="text"
+                              required
+                              minLength={VALIDATION_LIMITS.NAME_MIN}
+                              maxLength={VALIDATION_LIMITS.NAME_MAX}
+                              autoComplete="name"
+                              placeholder="مثال: أحمد محمد علي"
+                              value={nameInput}
+                              onChange={(e) => setNameInput(e.target.value)}
+                              className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 pr-10 pl-4 py-3 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-teal-600 min-h-[46px]"
+                            />
+                          </div>
                         </div>
-                      </div>
+
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                            رقم البطاقة الشخصية (اختياري)
+                          </label>
+                          <div className="relative">
+                            <CreditCard className="h-4 w-4 text-slate-400 absolute right-3.5 top-3.5" />
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              dir="ltr"
+                              maxLength={NATIONAL_ID_LIMITS.MAX_LEN}
+                              placeholder="مثال: 01012345678"
+                              value={nationalIdInput}
+                              onChange={(e) =>
+                                setNationalIdInput(sanitizeNationalIdInput(e.target.value))
+                              }
+                              className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 pr-10 pl-4 py-3 text-sm text-slate-900 dark:text-white font-mono-tabular focus:outline-none focus:ring-2 focus:ring-teal-600 min-h-[46px]"
+                            />
+                          </div>
+                          <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                            {NATIONAL_ID_HELPER_TEXT_AR}
+                          </p>
+                        </div>
+                      </>
                     )}
 
                     <div>

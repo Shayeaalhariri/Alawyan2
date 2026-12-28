@@ -38,6 +38,7 @@ import {
 } from '../types';
 import { PWAInstallButton } from './PWAInstallButton';
 import { SecureMediaImage } from './SecureMediaImage';
+import { ReverseOtpWhatsAppCard } from '../features/whatsapp-auth';
 
 interface UserProfileViewProps {
   profile: UserProfile;
@@ -465,6 +466,18 @@ export const UserProfileView: React.FC<UserProfileViewProps> = ({
           </div>
         </form>
       </div>
+
+      {!profile.phoneVerified && (
+        <ReverseOtpWhatsAppCard
+          initialPhone={profile.phone}
+          apiBaseUrl={
+            import.meta.env.VITE_WHATSAPP_AUTH_URL
+              ? `${String(import.meta.env.VITE_WHATSAPP_AUTH_URL).replace(/\/+$/, '')}/api/auth/whatsapp/reverse-otp`
+              : undefined
+          }
+          enableFirestoreListener
+        />
+      )}
 
       <PWAInstallButton variant="card" />
 

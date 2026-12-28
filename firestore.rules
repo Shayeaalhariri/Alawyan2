@@ -2770,6 +2770,128 @@ service cloud.firestore {
 
       allow update, delete: if false;
     }
+
+    // --- Isolated Reverse-OTP WhatsApp Verification Challenges (Backend-Only Writes) ---
+    function isValidWhatsAppVerificationChallenge(data) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'phone', 'codeDigestHex',
+          'status', 'attemptCount', 'createdAt', 'expiresAt', 'verifiedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerUid', 'phone', 'codeDigestHex',
+          'status', 'attemptCount', 'createdAt', 'expiresAt', 'verifiedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.ownerUid)
+        && data.phone is string && data.phone.matches('^\\+[0-9]{7,15}$')
+        && data.codeDigestHex is string && data.codeDigestHex.size() == 64
+        && data.status in ['pending', 'verified', 'expired']
+        && data.attemptCount is int && data.attemptCount >= 0 && data.attemptCount <= 10
+        && data.createdAt is timestamp
+        && data.expiresAt is timestamp && data.expiresAt > data.createdAt
+        && (data.verifiedAt == null || data.verifiedAt is timestamp);
+    }
+
+    match /whatsapp_verification_challenges/{challengeId} {
+      // Owner can read ONLY their own challenge document; Super Admin can inspect for support/audit.
+      allow get: if isValidId(challengeId)
+        && isVerifiedUser()
+        && (existing().ownerUid == request.auth.uid || isSuperAdmin());
+
+      // Listing challenges is strictly limited to Super Admin to block enumeration.
+      allow list: if isSuperAdmin();
+
+      // Strictly backend-only writes (blocks any client-side creation or self-verification).
+      allow create, update, delete: if false;
+    }
+
+    // --- Isolated Manual Admin Account Verification & Unique Optional National ID Registry ---
+    function isValidNationalIdRegistry(data) {
+      return data.keys().hasAll(['nationalIdKey', 'ownerUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['nationalIdKey', 'ownerUid', 'createdAt', 'updatedAt'])
+        && data.nationalIdKey is string && data.nationalIdKey.matches('^[0-9]{4,30}$')
+        && isValidId(data.ownerUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /national_id_registry/{nationalIdKey} {
+      allow get: if isVerifiedUser() && nationalIdKey.matches('^[0-9]{4,30}$');
+      allow list: if false;
+
+      allow create: if isVerifiedUser()
+        && nationalIdKey.matches('^[0-9]{4,30}$')
+        && isValidNationalIdRegistry(incoming())
+        && incoming().nationalIdKey == nationalIdKey
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if false;
+      allow delete: if isSuperAdmin();
+    }
+
+    function isValidUserVerificationRequest(data) {
+      return data.keys().hasAll([
+          'uid', 'fullName', 'phone', 'nationalId', 'authProvider',
+          'status', 'rejectionReason', 'submittedAtIso', 'reviewedBy',
+          'submittedAt', 'reviewedAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'fullName', 'phone', 'nationalId', 'authProvider',
+          'status', 'rejectionReason', 'submittedAtIso', 'reviewedBy',
+          'submittedAt', 'reviewedAt', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 100
+        && data.phone is string && data.phone.size() >= 7 && data.phone.size() <= 20 && data.phone.matches('^\\+?[0-9]{7,15}$')
+        && data.nationalId is string && (data.nationalId == '' || data.nationalId.matches('^[0-9]{4,30}$'))
+        && data.authProvider in ['google', 'phone']
+        && data.status in ['pending', 'approved', 'rejected']
+        && data.rejectionReason is string && data.rejectionReason.size() <= 300
+        && data.submittedAtIso is string && data.submittedAtIso.size() <= 40
+        && data.reviewedBy is string && data.reviewedBy.size() <= 128
+        && data.submittedAt is timestamp
+        && (data.reviewedAt == null || data.reviewedAt is timestamp)
+        && data.updatedAt is timestamp;
+    }
+
+    match /user_verification_requests/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isStaffUsersManager());
+      allow list: if isStaffUsersManager();
+
+      allow create: if isValidId(uid)
+        && isVerifiedUser()
+        && request.auth.uid == uid
+        && isValidUserVerificationRequest(incoming())
+        && incoming().uid == uid
+        && incoming().status == 'pending'
+        && incoming().rejectionReason == ''
+        && incoming().reviewedBy == ''
+        && incoming().reviewedAt == null
+        && incoming().submittedAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          incoming().nationalId == ''
+          || (
+            existsAfter(/databases/$(database)/documents/national_id_registry/$(incoming().nationalId))
+            && getAfter(/databases/$(database)/documents/national_id_registry/$(incoming().nationalId)).data.ownerUid == uid
+          )
+        );
+
+      allow update: if isValidId(uid)
+        && isStaffUsersManager()
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'rejectionReason', 'reviewedBy', 'reviewedAt', 'updatedAt'
+        ])
+        && incoming().status in ['pending', 'approved', 'rejected']
+        && incoming().rejectionReason is string && incoming().rejectionReason.size() <= 300
+        && incoming().reviewedBy == request.auth.uid
+        && incoming().reviewedAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow delete: if isSuperAdmin();
+    }
   }
 }
 

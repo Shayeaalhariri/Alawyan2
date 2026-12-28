@@ -29,6 +29,10 @@ import { WelcomeAuthScreen } from './components/WelcomeAuthScreen';
 import { MediaPolicyProvider } from './contexts/MediaPolicyContext';
 import { PriceVisibilityProvider } from './contexts/PriceVisibilityContext';
 import { useUnreadAdminNotesCount } from './features/admin-notes';
+import {
+  PendingVerificationPage,
+  useManualVerificationGate,
+} from './features/manual-verification';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { useTheme } from './hooks/useTheme';
 import { auth, testConnection } from './lib/firebase';
@@ -572,6 +576,11 @@ function AppContent() {
   );
 
   const unreadAdminNotesCount = useUnreadAdminNotesCount(profile);
+  const {
+    verificationRequest,
+    isBlockedByVerification,
+    refreshVerification,
+  } = useManualVerificationGate(profile, isOnline);
 
   const unreadNotificationsCount = useMemo(
     () => notifications.filter((n) => !n.isRead).length + unreadAdminNotesCount,
@@ -986,6 +995,18 @@ function AppContent() {
       <AccountSuspendedScreen
         profile={profile}
         onSignedOut={handleSignOut}
+      />
+    );
+  }
+
+  // 3b. Manual Admin Verification Gate (only affects users with pending/rejected verification requests)
+  if (isBlockedByVerification && verificationRequest) {
+    return (
+      <PendingVerificationPage
+        request={verificationRequest}
+        isOnline={isOnline}
+        onRefresh={refreshVerification}
+        onSignOut={handleSignOut}
       />
     );
   }
