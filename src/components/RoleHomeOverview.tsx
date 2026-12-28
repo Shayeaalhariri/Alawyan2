@@ -14,6 +14,7 @@ import {
   Navigation,
   Shield,
   User,
+  UserCheck,
   Users,
 } from 'lucide-react';
 import {
@@ -38,6 +39,7 @@ export type NavSection =
   | 'driver_apply'
   | 'areas'
   | 'users'
+  | 'pending_verifications'
   | 'moderators'
   | 'policies'
   | 'audit'
@@ -176,6 +178,13 @@ export const RoleHomeOverview: React.FC<RoleHomeOverviewProps> = ({
       title: 'إدارة المستخدمين',
       description: 'عرض الحسابات المسجلة، تعديل البيانات، الإيقاف المؤقت أو النهائي.',
       icon: Users,
+    });
+    adminCards.push({
+      id: 'pending_verifications',
+      title: 'طلبات التسجيل الجديدة',
+      description: 'مراجعة الحسابات الجديدة يدوياً، التواصل عبر واتساب، والقبول أو الرفض مع السبب.',
+      icon: UserCheck,
+      amber: true,
     });
   }
   if (isSuperAdmin) {

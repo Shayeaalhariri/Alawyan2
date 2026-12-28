@@ -1,5 +1,18 @@
 import React, { useEffect, useState } from 'react';
-import { CheckCircle2, Cloud, FileText, FlaskConical, Loader2, Save, Settings, XCircle } from 'lucide-react';
+import {
+  CheckCircle2,
+  Cloud,
+  FileText,
+  FlaskConical,
+  Loader2,
+  MessageCircle,
+  Plus,
+  Save,
+  Settings,
+  Star,
+  Trash2,
+  XCircle,
+} from 'lucide-react';
 import {
   fetchMediaStorageStatus,
   runB2SelfTest,
@@ -15,7 +28,12 @@ import {
   saveAppSettings,
   savePolicy,
 } from '../services/userService';
-import type { AppSettings, PolicyDocument, UserProfile } from '../types';
+import type {
+  AppSettings,
+  PolicyDocument,
+  SupportWhatsAppContactSetting,
+  UserProfile,
+} from '../types';
 import { DatabaseStorageMonitorPanel } from './DatabaseStorageMonitorPanel';
 import { MediaPermissionsAdminPanel } from './MediaPermissionsAdminPanel';
 import { SyncStatusBar } from './SyncStatusBar';
@@ -125,6 +143,53 @@ export const PolicyAndSettingsAdmin: React.FC<PolicyAndSettingsAdminProps> = ({
     }
   };
 
+  const handleAddWhatsAppContact = () => {
+    setSettings((prev) => {
+      const current = prev.supportWhatsAppContacts ?? [];
+      if (current.length >= 10) return prev;
+      const nextIndex = current.length + 1;
+      const newContact: SupportWhatsAppContactSetting = {
+        id: `wa_${Date.now()}_${nextIndex}`,
+        label: current.length === 0 ? 'المسؤول (الرقم الأساسي)' : `مشرف ${nextIndex}`,
+        phone: '',
+        isPrimary: current.length === 0,
+      };
+      return { ...prev, supportWhatsAppContacts: [...current, newContact] };
+    });
+  };
+
+  const handleUpdateWhatsAppContact = (
+    index: number,
+    patch: Partial<SupportWhatsAppContactSetting>
+  ) => {
+    setSettings((prev) => {
+      const list = [...(prev.supportWhatsAppContacts ?? [])];
+      if (!list[index]) return prev;
+      list[index] = { ...list[index], ...patch };
+      return { ...prev, supportWhatsAppContacts: list };
+    });
+  };
+
+  const handleSetPrimaryWhatsAppContact = (index: number) => {
+    setSettings((prev) => {
+      const list = (prev.supportWhatsAppContacts ?? []).map((item, idx) => ({
+        ...item,
+        isPrimary: idx === index,
+      }));
+      return { ...prev, supportWhatsAppContacts: list };
+    });
+  };
+
+  const handleRemoveWhatsAppContact = (index: number) => {
+    setSettings((prev) => {
+      const list = (prev.supportWhatsAppContacts ?? []).filter((_, idx) => idx !== index);
+      if (list.length > 0 && !list.some((item) => item.isPrimary)) {
+        list[0] = { ...list[0], isPrimary: true };
+      }
+      return { ...prev, supportWhatsAppContacts: list };
+    });
+  };
+
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!isOnline || !isSuperAdmin) return;
@@ -138,10 +203,13 @@ export const PolicyAndSettingsAdmin: React.FC<PolicyAndSettingsAdminProps> = ({
         maintenanceMode: settings.maintenanceMode,
         showPricesPublicly: Boolean(settings.showPricesPublicly),
         supportPhone: settings.supportPhone,
+        supportWhatsAppContacts: settings.supportWhatsAppContacts ?? [],
+        supportJoinLink: settings.supportJoinLink ?? '',
+        supportJoinLabel: settings.supportJoinLabel ?? '',
       });
       setSettings(saved);
       onSettingsUpdated?.(saved);
-      setFeedback('تم حفظ إعدادات التطبيق العامة وتحديث سجل التدقيق.');
+      setFeedback('تم حفظ إعدادات التطبيق العامة وأرقام الواتساب بنجاح وتحديث سجل التدقيق.');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'تعذر حفظ الإعدادات.');
     } finally {
@@ -260,15 +328,143 @@ export const PolicyAndSettingsAdmin: React.FC<PolicyAndSettingsAdminProps> = ({
 
             <div>
               <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
-                هاتف الدعم الفني والشكاوى
+                هاتف الدعم الفني وواتساب التحقق
               </label>
               <input
                 type="tel"
                 dir="ltr"
+                maxLength={20}
+                placeholder="967778174030"
                 value={settings.supportPhone}
                 onChange={(e) => setSettings((s) => ({ ...s, supportPhone: e.target.value }))}
                 className="w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 py-2.5 text-sm text-slate-900 dark:text-white font-mono-tabular"
               />
+              <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                رقم واحد بصيغة دولية (يُستخدم إذا كانت قائمة أرقام واتساب المراجعة أدناه فارغة).
+              </p>
+            </div>
+          </div>
+
+          {/* Multi-Number WhatsApp Verification Support Manager */}
+          <div className="rounded-2xl border border-emerald-200/80 dark:border-emerald-800/70 bg-emerald-50/40 dark:bg-emerald-950/20 p-4 space-y-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <MessageCircle className="h-4 w-4 text-emerald-700 dark:text-emerald-400 shrink-0" />
+                <div>
+                  <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">
+                    أرقام واتساب المسؤول والمشرفين (شاشة انتظار التسجيل)
+                  </h3>
+                  <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                    يمكن إضافة حتى 10 أرقام. رقم واحد = فتح مباشر، عدة أرقام = قائمة اختيار للمستخدم الجديد.
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={(settings.supportWhatsAppContacts?.length ?? 0) >= 10}
+                onClick={handleAddWhatsAppContact}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-3 py-1.5 text-xs font-bold text-white disabled:opacity-50 cursor-pointer"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>إضافة رقم</span>
+              </button>
+            </div>
+
+            {(settings.supportWhatsAppContacts?.length ?? 0) === 0 ? (
+              <div className="rounded-xl border border-dashed border-emerald-300 dark:border-emerald-800 bg-white/70 dark:bg-slate-900/60 px-3.5 py-3 text-[11px] text-slate-600 dark:text-slate-400">
+                لا توجد أرقام مضافة من اللوحة حالياً — سيُستخدم رقم الدعم أعلاه أو الاحتياطي المعرّف في الكود (`supportContacts.ts`).
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {(settings.supportWhatsAppContacts ?? []).map((contact, idx) => (
+                  <div
+                    key={contact.id}
+                    className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-2.5"
+                  >
+                    <input
+                      type="text"
+                      maxLength={60}
+                      placeholder="التسمية (مثال: المشرف 1)"
+                      value={contact.label}
+                      onChange={(e) =>
+                        handleUpdateWhatsAppContact(idx, { label: e.target.value })
+                      }
+                      className="sm:col-span-5 min-h-[40px] rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 text-xs text-slate-900 dark:text-white"
+                    />
+                    <input
+                      type="tel"
+                      dir="ltr"
+                      maxLength={15}
+                      placeholder="967778174030"
+                      value={contact.phone}
+                      onChange={(e) =>
+                        handleUpdateWhatsAppContact(idx, {
+                          phone: e.target.value.replace(/\D/g, '').slice(0, 15),
+                        })
+                      }
+                      className="sm:col-span-4 min-h-[40px] rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 text-xs text-slate-900 dark:text-white font-mono-tabular"
+                    />
+                    <div className="sm:col-span-3 flex items-center justify-end gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => handleSetPrimaryWhatsAppContact(idx)}
+                        title="تعيين كرقم أساسي"
+                        className={`inline-flex min-h-[38px] items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-bold transition-colors cursor-pointer ${
+                          contact.isPrimary
+                            ? 'border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300'
+                            : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <Star className={`h-3.5 w-3.5 ${contact.isPrimary ? 'fill-current' : ''}`} />
+                        <span>{contact.isPrimary ? 'أساسي' : 'تعيين'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveWhatsAppContact(idx)}
+                        aria-label="حذف الرقم"
+                        className="flex h-[38px] w-[38px] items-center justify-center rounded-lg border border-rose-200 dark:border-rose-800 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-emerald-200/60 dark:border-emerald-800/50">
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  رابط انضمام اختياري (قناة / مجموعة واتساب https://)
+                </label>
+                <input
+                  type="url"
+                  dir="ltr"
+                  maxLength={300}
+                  placeholder="https://chat.whatsapp.com/..."
+                  value={settings.supportJoinLink ?? ''}
+                  onChange={(e) =>
+                    setSettings((s) => ({ ...s, supportJoinLink: e.target.value }))
+                  }
+                  className="w-full min-h-[40px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs text-slate-900 dark:text-white font-mono-tabular"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  نص زر رابط الانضمام
+                </label>
+                <input
+                  type="text"
+                  maxLength={80}
+                  placeholder="الانضمام إلى قناة التحديثات"
+                  value={settings.supportJoinLabel ?? ''}
+                  onChange={(e) =>
+                    setSettings((s) => ({ ...s, supportJoinLabel: e.target.value }))
+                  }
+                  className="w-full min-h-[40px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs text-slate-900 dark:text-white"
+                />
+              </div>
             </div>
           </div>
 

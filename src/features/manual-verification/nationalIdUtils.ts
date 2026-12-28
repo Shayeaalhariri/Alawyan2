@@ -1,4 +1,8 @@
-import { NATIONAL_ID_LIMITS } from './types';
+import {
+  NATIONAL_ID_LIMITS,
+  VERIFICATION_STATUS_LABELS,
+  type UserVerificationRequest,
+} from './types';
 
 const ARABIC_INDIC_DIGITS = '٠١٢٣٤٥٦٧٨٩';
 const PERSIAN_INDIC_DIGITS = '۰۱۲۳۴۵۶۷۸۹';
@@ -42,6 +46,30 @@ export function buildManualWhatsAppUrl(rawPhone: string, fullName?: string): str
   const greetingName = fullName?.trim() ? ` ${fullName.trim()}` : '';
   const message = `مرحباً${greetingName}، نتواصل معك من إدارة منصة «على وين» للتحقق من طلب تسجيل حسابك الجديد.`;
   return `https://wa.me/${digits}?text=${encodeURIComponent(message)}`;
+}
+
+/**
+ * Builds a strict https://wa.me/<supportDigits>?text=... URL for the waiting user
+ * to contact administration with their full name, registered phone, and request status.
+ */
+export function buildSupportWhatsAppUrl(
+  rawSupportPhone: string,
+  request: Pick<UserVerificationRequest, 'fullName' | 'phone' | 'status' | 'rejectionReason'>
+): string | null {
+  const digits = sanitizeNationalIdInput(rawSupportPhone);
+  if (!/^[0-9]{7,15}$/.test(digits)) return null;
+
+  const statusLabel = VERIFICATION_STATUS_LABELS[request.status]?.label || request.status;
+  const lines = [
+    'مرحباً إدارة منصة «على وين»، أرغب في متابعة طلب تسجيل حسابي:',
+    `- الاسم: ${request.fullName.trim() || 'غير محدد'}`,
+    `- رقم الهاتف: ${request.phone.trim() || 'غير محدد'}`,
+    `- حالة الطلب: ${statusLabel}`,
+  ];
+  if (request.status === 'rejected' && request.rejectionReason?.trim()) {
+    lines.push(`- سبب الرفض المسجّل: ${request.rejectionReason.trim()}`);
+  }
+  return `https://wa.me/${digits}?text=${encodeURIComponent(lines.join('\n'))}`;
 }
 
 export function formatVerificationDateAr(value: unknown, fallbackIso?: string): string {

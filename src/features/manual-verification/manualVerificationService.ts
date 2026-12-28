@@ -341,6 +341,134 @@ export async function rejectVerificationRequest(
   }
 }
 
+export interface DeleteVerificationRequestOptions {
+  releaseNationalId?: boolean;
+  deleteUserProfile?: boolean;
+}
+
+/**
+ * Super-Admin-only atomic deletion of a new registration verification request.
+ * Optionally releases `national_id_registry/{nationalId}` (only when owned by `target.uid`)
+ * and removes `users/{uid}` + `phone_registry/{phone}` (only when owned by `target.uid`).
+ * Never allows deleting a `super_admin` account or the acting admin's own record.
+ */
+export async function deleteVerificationRequest(
+  adminUser: UserProfile,
+  target: UserVerificationRequest,
+  options: DeleteVerificationRequestOptions = {}
+): Promise<{
+  deletedRequest: boolean;
+  releasedNationalId: boolean;
+  deletedProfile: boolean;
+  releasedPhone: boolean;
+}> {
+  if (adminUser.role !== 'super_admin') {
+    throw new Error('صلاحية حذف طلبات التسجيل محصورة بمدير النظام (Super Admin) فقط.');
+  }
+  if (!target.uid || target.uid === adminUser.uid) {
+    throw new Error('لا يمكن حذف حساب مدير النظام الحالي.');
+  }
+
+  const releaseNationalId = options.releaseNationalId !== false;
+  const deleteUserProfile = options.deleteUserProfile !== false;
+
+  const cleanNationalId = sanitizeNationalIdInput(target.nationalId);
+  const phoneKey = sanitizeNationalIdInput(target.phone);
+
+  const reqRef = doc(db, VERIFICATION_REQUESTS_COLLECTION, target.uid);
+  const natRef =
+    releaseNationalId && cleanNationalId
+      ? doc(db, NATIONAL_ID_REGISTRY_COLLECTION, cleanNationalId)
+      : null;
+  const userRef = deleteUserProfile ? doc(db, 'users', target.uid) : null;
+  const phoneRef =
+    deleteUserProfile && /^[0-9]{7,15}$/.test(phoneKey)
+      ? doc(db, 'phone_registry', phoneKey)
+      : null;
+
+  const path = `${VERIFICATION_REQUESTS_COLLECTION}/${target.uid}`;
+
+  try {
+    const result = await runTransaction(db, async (tx) => {
+      // Read phase first (Firestore transaction requirement)
+      const [reqSnap, natSnap, userSnap, phoneSnap] = await Promise.all([
+        tx.get(reqRef),
+        natRef ? tx.get(natRef) : Promise.resolve(null),
+        userRef ? tx.get(userRef) : Promise.resolve(null),
+        phoneRef ? tx.get(phoneRef) : Promise.resolve(null),
+      ]);
+
+      if (userSnap?.exists()) {
+        const role = String((userSnap.data() as { role?: unknown }).role ?? '');
+        if (role === 'super_admin') {
+          throw new Error('لا يمكن حذف حساب يمتلك صلاحية مدير النظام (Super Admin).');
+        }
+      }
+
+      let deletedRequest = false;
+      let releasedNat = false;
+      let deletedProf = false;
+      let releasedPh = false;
+
+      if (reqSnap.exists()) {
+        tx.delete(reqRef);
+        deletedRequest = true;
+      }
+
+      if (
+        natRef &&
+        natSnap?.exists() &&
+        String((natSnap.data() as { ownerUid?: unknown }).ownerUid ?? '') === target.uid
+      ) {
+        tx.delete(natRef);
+        releasedNat = true;
+      }
+
+      if (
+        phoneRef &&
+        phoneSnap?.exists() &&
+        String((phoneSnap.data() as { ownerUid?: unknown }).ownerUid ?? '') === target.uid
+      ) {
+        tx.delete(phoneRef);
+        releasedPh = true;
+      }
+
+      if (userRef && userSnap?.exists()) {
+        tx.delete(userRef);
+        deletedProf = true;
+      }
+
+      return {
+        deletedRequest,
+        releasedNationalId: releasedNat,
+        deletedProfile: deletedProf,
+        releasedPhone: releasedPh,
+      };
+    });
+
+    void writeAuditLog({
+      actorUid: adminUser.uid,
+      actorName: adminUser.fullName,
+      actorRole: adminUser.role,
+      actionType: 'delete_verification_request',
+      targetType: 'user_verification_request',
+      targetId: target.uid,
+      previousValue: `${target.fullName} | ${target.phone} | ${target.status}`,
+      newValue: JSON.stringify(result),
+    }).catch(() => {});
+
+    return result;
+  } catch (err) {
+    if (
+      err instanceof Error &&
+      (err.message.includes('لا يمكن حذف حساب') || err.message.includes('صلاحية حذف'))
+    ) {
+      throw err;
+    }
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
 export function triggerBrowserDecisionNotification(
   status: 'approved' | 'rejected',
   rejectionReason?: string

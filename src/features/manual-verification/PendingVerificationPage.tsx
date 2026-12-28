@@ -1,13 +1,16 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Bell,
   BellOff,
   CheckCircle2,
+  ChevronDown,
   Clock,
   CreditCard,
+  ExternalLink,
   Loader2,
   LogOut,
+  MessageCircle,
   Phone,
   RefreshCw,
   ShieldCheck,
@@ -16,7 +19,12 @@ import {
   XCircle,
 } from 'lucide-react';
 import { BrandLogo } from '../../components/BrandLogo';
-import { formatVerificationDateAr } from './nationalIdUtils';
+import { buildSupportWhatsAppUrl, formatVerificationDateAr } from './nationalIdUtils';
+import {
+  getValidSupportJoinLink,
+  resolveSupportWhatsAppContacts,
+  type SupportWhatsAppContact,
+} from './supportContacts';
 import { VERIFICATION_STATUS_LABELS, type UserVerificationRequest } from './types';
 
 export interface PendingVerificationPageProps {
@@ -24,6 +32,10 @@ export interface PendingVerificationPageProps {
   isOnline: boolean;
   onRefresh: () => Promise<void>;
   onSignOut: () => void;
+  fallbackSupportPhone?: string;
+  supportContactsOverride?: SupportWhatsAppContact[];
+  joinLinkOverride?: string;
+  joinLabelOverride?: string;
 }
 
 type BrowserNotifState = 'default' | 'granted' | 'denied' | 'unsupported';
@@ -40,10 +52,54 @@ export const PendingVerificationPage: React.FC<PendingVerificationPageProps> = (
   isOnline,
   onRefresh,
   onSignOut,
+  fallbackSupportPhone,
+  supportContactsOverride,
+  joinLinkOverride,
+  joinLabelOverride,
 }) => {
   const [refreshing, setRefreshing] = useState(false);
   const [notifState, setNotifState] = useState<BrowserNotifState>(getInitialNotifPermission);
   const [requestingNotif, setRequestingNotif] = useState(false);
+  const [showWaMenu, setShowWaMenu] = useState(false);
+  const waMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const supportContacts = useMemo(
+    () =>
+      resolveSupportWhatsAppContacts(fallbackSupportPhone, supportContactsOverride)
+        .map((contact) => ({
+          ...contact,
+          url: buildSupportWhatsAppUrl(contact.phone, request),
+        }))
+        .filter((contact): contact is typeof contact & { url: string } => Boolean(contact.url)),
+    [fallbackSupportPhone, supportContactsOverride, request]
+  );
+
+  const joinLink = useMemo(
+    () => getValidSupportJoinLink(joinLinkOverride, joinLabelOverride),
+    [joinLinkOverride, joinLabelOverride]
+  );
+
+  useEffect(() => {
+    if (!showWaMenu) return;
+    const handlePointerDown = (e: MouseEvent | TouchEvent) => {
+      if (waMenuRef.current && !waMenuRef.current.contains(e.target as Node)) {
+        setShowWaMenu(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowWaMenu(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('touchstart', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('touchstart', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [showWaMenu]);
 
   const isRejected = request.status === 'rejected';
   const statusMeta = VERIFICATION_STATUS_LABELS[request.status];
@@ -136,6 +192,55 @@ export const PendingVerificationPage: React.FC<PendingVerificationPageProps> = (
                 </p>
               </div>
             </div>
+          </div>
+        )}
+
+        {/* Primary Top WhatsApp Contact Action (Always Dropdown with Added Numbers) */}
+        {supportContacts.length > 0 && (
+          <div ref={waMenuRef} className="relative">
+            <button
+              type="button"
+              aria-expanded={showWaMenu}
+              aria-haspopup="menu"
+              onClick={() => setShowWaMenu((prev) => !prev)}
+              className="w-full inline-flex min-h-[48px] items-center justify-center gap-2 rounded-2xl bg-emerald-600 hover:bg-emerald-700 px-4 py-3 text-sm font-bold text-white shadow-sm transition-colors cursor-pointer"
+            >
+              <MessageCircle className="h-4.5 w-4.5 shrink-0" />
+              <span>الانضمام عبر الواتساب</span>
+              <ChevronDown
+                className={`h-4 w-4 shrink-0 transition-transform ${showWaMenu ? 'rotate-180' : ''}`}
+              />
+            </button>
+
+            {showWaMenu && (
+              <div
+                role="menu"
+                className="mt-2 rounded-2xl border border-emerald-200 dark:border-emerald-800 bg-white dark:bg-slate-900 p-1.5 shadow-lg space-y-1"
+              >
+                {supportContacts.map((contact) => (
+                  <a
+                    key={contact.id}
+                    role="menuitem"
+                    href={contact.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={() => setShowWaMenu(false)}
+                    className="flex items-center justify-between gap-3 rounded-xl px-3.5 py-2.5 text-xs font-bold text-slate-800 dark:text-slate-100 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 transition-colors"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <MessageCircle className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                      <span className="truncate">{contact.label}</span>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <span dir="ltr" className="font-mono-tabular text-[11px] text-slate-500 dark:text-slate-400">
+                        {contact.phone}
+                      </span>
+                      <ExternalLink className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                    </div>
+                  </a>
+                ))}
+              </div>
+            )}
           </div>
         )}
 
@@ -249,6 +354,19 @@ export const PendingVerificationPage: React.FC<PendingVerificationPageProps> = (
               </div>
             )}
           </div>
+        )}
+
+        {/* Optional Secondary Join Link (only if configured with a valid https:// URL) */}
+        {joinLink && (
+          <a
+            href={joinLink.url}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="w-full inline-flex min-h-[42px] items-center justify-center gap-2 rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/60 dark:bg-emerald-950/30 hover:bg-emerald-100/70 dark:hover:bg-emerald-900/40 px-4 py-2 text-xs font-bold text-emerald-800 dark:text-emerald-300 transition-colors"
+          >
+            <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+            <span>{joinLink.label}</span>
+          </a>
         )}
 
         {/* Footer Actions */}

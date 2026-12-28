@@ -31,6 +31,7 @@ import { PriceVisibilityProvider } from './contexts/PriceVisibilityContext';
 import { useUnreadAdminNotesCount } from './features/admin-notes';
 import {
   PendingVerificationPage,
+  PendingVerificationsPage,
   useManualVerificationGate,
 } from './features/manual-verification';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
@@ -560,6 +561,7 @@ function AppContent() {
         'driver_apply',
         'areas',
         'users',
+        'pending_verifications',
         'moderators',
         'policies',
         'audit',
@@ -1007,6 +1009,10 @@ function AppContent() {
         isOnline={isOnline}
         onRefresh={refreshVerification}
         onSignOut={handleSignOut}
+        fallbackSupportPhone={appSettings.supportPhone}
+        supportContactsOverride={appSettings.supportWhatsAppContacts}
+        joinLinkOverride={appSettings.supportJoinLink}
+        joinLabelOverride={appSettings.supportJoinLabel}
       />
     );
   }
@@ -1323,6 +1329,13 @@ function AppContent() {
           currentUser={profile}
           isOnline={isOnline}
           initialTab="users"
+        />
+      )}
+
+      {activeSection === 'pending_verifications' && canManageUsers && (
+        <PendingVerificationsPage
+          currentUser={profile}
+          isOnline={isOnline}
         />
       )}
 

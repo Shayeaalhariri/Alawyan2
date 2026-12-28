@@ -18,6 +18,7 @@ import {
   Shield,
   Sun,
   User,
+  UserCheck,
   Users,
 } from 'lucide-react';
 import {
@@ -152,6 +153,12 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
     }
     if (isSuperAdmin || (isModerator && perms.includes('manage_users'))) {
       items.push({ id: 'users', label: 'المستخدمون', icon: Users, group: 'admin' });
+      items.push({
+        id: 'pending_verifications',
+        label: 'طلبات التسجيل الجديدة',
+        icon: UserCheck,
+        group: 'admin',
+      });
     }
     if (isSuperAdmin) {
       items.push({ id: 'moderators', label: 'المشرفون', icon: Shield, group: 'admin' });

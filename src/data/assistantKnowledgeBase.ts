@@ -72,6 +72,7 @@ export const TAB_LABELS_AR: Record<NavSection, string> = {
   driver_apply: 'ملف السائق والاشتراك',
   areas: 'المناطق والحدود',
   users: 'إدارة المستخدمين',
+  pending_verifications: 'طلبات التسجيل الجديدة',
   moderators: 'إدارة المشرفين',
   policies: 'السياسة والإعدادات',
   audit: 'سجل التدقيق',

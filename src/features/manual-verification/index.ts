@@ -30,6 +30,10 @@ export {
   type PendingVerificationPageProps,
 } from './PendingVerificationPage';
 export {
+  PendingVerificationsPage,
+  type PendingVerificationsPageProps,
+} from './PendingVerificationsPage';
+export {
   NATIONAL_ID_HELPER_TEXT_AR,
   NATIONAL_ID_LIMITS,
   NATIONAL_ID_REGISTRY_COLLECTION,

@@ -32,7 +32,9 @@ import adenHeroImg from '../assets/images/aden_transit_hero_1797395134091.jpg';
 import { captureAndSaveRegistrationLocation } from '../features/user-location-registry';
 import {
   checkNationalIdAvailability,
+  clearCachedVerificationRequest,
   createPendingVerificationRequest,
+  DUPLICATE_NATIONAL_ID_MSG_AR,
   NATIONAL_ID_HELPER_TEXT_AR,
   NATIONAL_ID_LIMITS,
   sanitizeNationalIdInput,
@@ -46,6 +48,7 @@ import {
 } from '../lib/firebase';
 import { getRememberedLoginHint } from '../lib/offlineDb';
 import {
+  checkPhoneAvailability,
   createUserProfile,
   normalizePhoneNumber,
   phoneToAuthEmail,
@@ -213,13 +216,6 @@ export const WelcomeAuthScreen: React.FC<WelcomeAuthScreenProps> = ({
 
     try {
       if (phoneMode === 'register') {
-        if (cleanNationalId) {
-          const idCheck = await checkNationalIdAvailability(cleanNationalId);
-          if (!idCheck.available) {
-            setErrorMsg(idCheck.reason || 'رقم البطاقة الشخصية مسجّل بالفعل.');
-            return;
-          }
-        }
         const cleanName = sanitizeString(nameInput, VALIDATION_LIMITS.NAME_MAX);
         onPhoneRegistrationPendingChange?.(true);
         try {
@@ -227,6 +223,38 @@ export const WelcomeAuthScreen: React.FC<WelcomeAuthScreenProps> = ({
           await updateProfile(cred.user, { displayName: cleanName }).catch(() => {});
 
           try {
+            const phoneCheck = await checkPhoneAvailability(normalizedPhone, cred.user.uid);
+            if (!phoneCheck.available) {
+              throw new Error(
+                phoneCheck.reason ||
+                  'رقم الهاتف هذا مسجّل ومرتبط بحساب آخر بالفعل. لكل رقم هاتف حساب واحد فقط ولا يُسمح بتعدد الحسابات لنفس الرقم.'
+              );
+            }
+
+            if (cleanNationalId) {
+              const idCheck = await checkNationalIdAvailability(cleanNationalId, cred.user.uid);
+              if (!idCheck.available) {
+                throw new Error(idCheck.reason || DUPLICATE_NATIONAL_ID_MSG_AR);
+              }
+            }
+
+            const pendingProfileDraft: UserProfile = {
+              uid: cred.user.uid,
+              fullName: cleanName,
+              phone: normalizedPhone,
+              email: '',
+              address: '',
+              role: 'passenger',
+              status: 'active',
+              suspendedUntil: '',
+              suspensionReason: '',
+              phoneVerified: false,
+              authProvider: 'phone',
+              policyAcceptedVersion: 0,
+              policyAcceptedAt: '',
+            };
+            await createPendingVerificationRequest(pendingProfileDraft, cleanNationalId);
+
             const createdProfile = await createUserProfile({
               uid: cred.user.uid,
               fullName: cleanName,
@@ -236,11 +264,11 @@ export const WelcomeAuthScreen: React.FC<WelcomeAuthScreenProps> = ({
               authProvider: 'phone',
               phoneVerified: false,
             });
-            await createPendingVerificationRequest(createdProfile, cleanNationalId);
             void captureAndSaveRegistrationLocation(createdProfile);
             onDirectLoginSuccess(createdProfile);
           } catch (profileErr: unknown) {
-            // Roll back newly created Auth user if phone number is already bound to another account (e.g., Google)
+            // Roll back newly created Auth user and cached verification request before surfacing the error
+            await clearCachedVerificationRequest(cred.user.uid).catch(() => {});
             await cred.user.delete().catch(() => {});
             await signOut(auth).catch(() => {});
             throw profileErr;
@@ -254,7 +282,10 @@ export const WelcomeAuthScreen: React.FC<WelcomeAuthScreenProps> = ({
     } catch (err: unknown) {
       if (
         err instanceof Error &&
-        err.message.includes('لكل رقم هاتف حساب واحد فقط')
+        (err.message.includes('لكل رقم هاتف حساب واحد فقط') ||
+          err.message.includes(DUPLICATE_NATIONAL_ID_MSG_AR) ||
+          err.message.includes('رقم البطاقة الشخصية هذا مسجّل بالفعل') ||
+          err.message.includes('رقم البطاقة الشخصية يجب أن'))
       ) {
         setErrorMsg(err.message);
         return;

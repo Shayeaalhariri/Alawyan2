@@ -83,6 +83,9 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   maintenanceMode: false,
   showPricesPublicly: SHOW_PRICES_PUBLICLY,
   supportPhone: '',
+  supportWhatsAppContacts: [],
+  supportJoinLink: '',
+  supportJoinLabel: 'الانضمام إلى قناة التحديثات',
   updatedBy: 'system',
 };
 
@@ -1165,6 +1168,53 @@ export async function saveAppSettings(
   actor: UserProfile,
   settings: Omit<AppSettings, 'id' | 'updatedBy' | 'updatedAt'>
 ): Promise<AppSettings> {
+  const seenPhones = new Set<string>();
+  const cleanContacts: NonNullable<AppSettings['supportWhatsAppContacts']> = [];
+
+  for (const rawItem of settings.supportWhatsAppContacts ?? []) {
+    if (cleanContacts.length >= 10) break;
+    const stripped = String(rawItem.phone ?? '')
+      .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069]/g, '')
+      .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+      .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+      .replace(/\D/g, '')
+      .slice(0, 15);
+    if (!/^[0-9]{7,15}$/.test(stripped) || seenPhones.has(stripped)) continue;
+    seenPhones.add(stripped);
+
+    const safeIdRaw = String(rawItem.id ?? '')
+      .replace(/[^a-zA-Z0-9_-]/g, '_')
+      .slice(0, 40);
+    const id = safeIdRaw || `wa_${cleanContacts.length + 1}`;
+    const label = sanitizeString(rawItem.label || `دعم ${cleanContacts.length + 1}`, 60) || `دعم ${cleanContacts.length + 1}`;
+    cleanContacts.push({
+      id,
+      label,
+      phone: stripped,
+      isPrimary: Boolean(rawItem.isPrimary),
+    });
+  }
+
+  if (cleanContacts.length > 0 && !cleanContacts.some((c) => c.isPrimary)) {
+    cleanContacts[0].isPrimary = true;
+  }
+
+  const rawJoinLink = String(settings.supportJoinLink ?? '').trim().slice(0, 300);
+  let cleanJoinLink = '';
+  if (rawJoinLink) {
+    try {
+      const parsed = new URL(rawJoinLink);
+      if (parsed.protocol !== 'https:') {
+        throw new Error('يجب أن يبدأ رابط الانضمام بـ https://');
+      }
+      cleanJoinLink = parsed.toString().slice(0, 300);
+    } catch {
+      throw new Error('رابط الانضمام الاختياري غير صالح. يجب أن يبدأ بـ https:// أو يُترك فارغاً.');
+    }
+  }
+
+  const cleanJoinLabel = sanitizeString(settings.supportJoinLabel ?? '', 80);
+
   const payload: AppSettings = {
     id: 'global',
     cityDefault: sanitizeString(settings.cityDefault, 80) || 'عدن',
@@ -1172,6 +1222,9 @@ export async function saveAppSettings(
     maintenanceMode: settings.maintenanceMode,
     showPricesPublicly: Boolean(settings.showPricesPublicly ?? SHOW_PRICES_PUBLICLY),
     supportPhone: sanitizeString(settings.supportPhone, 20),
+    supportWhatsAppContacts: cleanContacts,
+    supportJoinLink: cleanJoinLink,
+    supportJoinLabel: cleanJoinLabel,
     updatedBy: actor.uid,
   };
 
@@ -1192,7 +1245,7 @@ export async function saveAppSettings(
     targetType: 'app_settings',
     targetId: 'global',
     previousValue: '',
-    newValue: JSON.stringify(payload),
+    newValue: JSON.stringify(payload).slice(0, 1950),
   });
 
   await cacheAppSettings(payload);

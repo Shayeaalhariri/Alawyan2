@@ -247,6 +247,31 @@ service cloud.firestore {
         && data.createdAt == request.time;
     }
 
+    function isValidSupportContactItem(item) {
+      return item is map
+        && item.keys().hasAll(['id', 'label', 'phone', 'isPrimary'])
+        && item.keys().hasOnly(['id', 'label', 'phone', 'isPrimary'])
+        && item.id is string && item.id.size() >= 1 && item.id.size() <= 40 && item.id.matches('^[a-zA-Z0-9_\\-]+$')
+        && item.label is string && item.label.size() >= 1 && item.label.size() <= 60
+        && item.phone is string && item.phone.matches('^[0-9]{7,15}$')
+        && item.isPrimary is bool;
+    }
+
+    function isValidSupportContactsList(items) {
+      return items is list
+        && items.size() <= 10
+        && (items.size() < 1 || isValidSupportContactItem(items[0]))
+        && (items.size() < 2 || isValidSupportContactItem(items[1]))
+        && (items.size() < 3 || isValidSupportContactItem(items[2]))
+        && (items.size() < 4 || isValidSupportContactItem(items[3]))
+        && (items.size() < 5 || isValidSupportContactItem(items[4]))
+        && (items.size() < 6 || isValidSupportContactItem(items[5]))
+        && (items.size() < 7 || isValidSupportContactItem(items[6]))
+        && (items.size() < 8 || isValidSupportContactItem(items[7]))
+        && (items.size() < 9 || isValidSupportContactItem(items[8]))
+        && (items.size() < 10 || isValidSupportContactItem(items[9]));
+    }
+
     function isValidAppSetting(data) {
       return data.keys().hasAll([
           'id', 'cityDefault', 'allowDriverSelfRegister',
@@ -254,7 +279,9 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'id', 'cityDefault', 'allowDriverSelfRegister',
-          'maintenanceMode', 'showPricesPublicly', 'supportPhone', 'updatedBy', 'updatedAt'
+          'maintenanceMode', 'showPricesPublicly', 'supportPhone',
+          'supportWhatsAppContacts', 'supportJoinLink', 'supportJoinLabel',
+          'updatedBy', 'updatedAt'
         ])
         && isValidId(data.id)
         && data.cityDefault is string && data.cityDefault.size() >= 2 && data.cityDefault.size() <= 80
@@ -262,6 +289,9 @@ service cloud.firestore {
         && data.maintenanceMode is bool
         && (!('showPricesPublicly' in data) || data.showPricesPublicly is bool)
         && data.supportPhone is string && data.supportPhone.size() <= 20
+        && (!('supportWhatsAppContacts' in data) || isValidSupportContactsList(data.supportWhatsAppContacts))
+        && (!('supportJoinLink' in data) || (data.supportJoinLink is string && data.supportJoinLink.size() <= 300 && (data.supportJoinLink == '' || data.supportJoinLink.matches('^https://.*'))))
+        && (!('supportJoinLabel' in data) || (data.supportJoinLabel is string && data.supportJoinLabel.size() <= 80))
         && isValidId(data.updatedBy)
         && data.updatedAt is timestamp;
     }

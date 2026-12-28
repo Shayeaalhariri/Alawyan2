@@ -115,6 +115,13 @@ export const HIDDEN_PRICE_LABEL_AR = 'يُحدد السعر عبر السائق'
 export const DRIVER_PRICE_MIN = 1;
 export const DRIVER_PRICE_MAX = 1_000_000;
 
+export interface SupportWhatsAppContactSetting {
+  id: string;
+  label: string;
+  phone: string;
+  isPrimary: boolean;
+}
+
 export interface AppSettings {
   id: string;
   cityDefault: string;
@@ -122,6 +129,9 @@ export interface AppSettings {
   maintenanceMode: boolean;
   showPricesPublicly?: boolean;
   supportPhone: string;
+  supportWhatsAppContacts?: SupportWhatsAppContactSetting[];
+  supportJoinLink?: string;
+  supportJoinLabel?: string;
   updatedBy: string;
   updatedAt?: unknown;
 }
