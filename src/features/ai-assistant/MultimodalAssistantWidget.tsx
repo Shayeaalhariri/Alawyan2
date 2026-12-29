@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
   Check,
+  ExternalLink,
   Hand,
   MessageSquareText,
   Mic,
@@ -16,6 +17,7 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
+import { resolveSupportWhatsAppContacts } from '../manual-verification/supportContacts';
 import { AssistantCardsList } from './AssistantCards';
 import {
   buildPendingConfirmationFromTool,
@@ -181,6 +183,8 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
   const sttAvailable = useMemo(() => isSttSupported(), []);
   const ttsAvailable = useMemo(() => isTtsSupported(), []);
   const [liveClientSupported, setLiveClientSupported] = useState<boolean>(false);
+  const supportWhatsAppContacts = useMemo(() => resolveSupportWhatsAppContacts(), []);
+  const primarySupportContact = supportWhatsAppContacts[0] ?? null;
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -460,14 +464,29 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
 
     if (typeof window === 'undefined') return;
     let createLiveClient: typeof import('./liveClient')['createAssistantLiveClient'];
+    let checkLiveStatus: typeof import('./liveClient')['fetchAssistantLiveStatus'];
     try {
       const mod = await import('./liveClient');
       createLiveClient = mod.createAssistantLiveClient;
+      checkLiveStatus = mod.fetchAssistantLiveStatus;
     } catch {
       setLiveServerAvailable(false);
       setVoiceNotice('تعذر تحميل وحدة الصوت المباشر — تم التحويل تلقائياً للوضع البديل.');
       startFallbackStt();
       return;
+    }
+
+    // If status has not yet been confirmed, probe with strict Content-Type JSON check first
+    // so Cloudflare SPA HTML 200 responses switch cleanly to Fallback without socket errors.
+    if (liveServerAvailable === null) {
+      const status = await checkLiveStatus();
+      if (!status?.ok || !status.available) {
+        setLiveServerAvailable(false);
+        setVoiceNotice('البث الصوتي المباشر غير متاح على هذه الاستضافة — تم تفعيل الإملاء الصوتي والكتابة تلقائياً.');
+        startFallbackStt();
+        return;
+      }
+      setLiveServerAvailable(true);
     }
 
     const client = createLiveClient({
@@ -1313,9 +1332,9 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
         </div>
       </div>
 
-      {/* Non-blocking notices */}
-      {viewMode === 'chat' && (contextNotice || voiceNotice) && (
-        <div className="space-y-1 border-b border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-800/80 dark:bg-amber-950/40 dark:text-amber-200">
+      {/* Non-blocking notices & manual support link in fallback mode */}
+      {viewMode === 'chat' && (contextNotice || voiceNotice || (effectiveOnline && liveServerAvailable === false && primarySupportContact)) && (
+        <div className="space-y-1.5 border-b border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-800/80 dark:bg-amber-950/40 dark:text-amber-200">
           {contextNotice && (
             <p className="flex items-start gap-1.5">
               <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
@@ -1327,6 +1346,20 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
               <MicOff className="mt-0.5 h-3.5 w-3.5 shrink-0" />
               <span>{voiceNotice}</span>
             </p>
+          )}
+          {effectiveOnline && liveServerAvailable === false && primarySupportContact && (
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-700 dark:text-slate-200">
+              <span>الكتابة والإملاء الصوتي والأدوات متاحة بالكامل.</span>
+              <a
+                href={`https://wa.me/${primarySupportContact.phone}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 font-semibold text-teal-800 underline-offset-2 hover:underline dark:text-teal-300"
+              >
+                <span>دعم واتساب</span>
+                <ExternalLink className="h-3 w-3 shrink-0" />
+              </a>
+            </div>
           )}
         </div>
       )}
@@ -1537,10 +1570,32 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
             placeholder={
               isLiveActive
                 ? 'اكتب رسالتك داخل نفس الجلسة المباشرة...'
+                : isFallbackMode
+                ? 'اكتب سؤالك أو استخدم زر الإملاء الصوتي...'
                 : 'اكتب سؤالك أو طلبك هنا...'
             }
             className="max-h-24 min-h-[44px] flex-1 resize-none rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-2.5 text-sm text-slate-900 focus:border-teal-600 focus:bg-white focus:outline-none dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100"
           />
+
+          {isFallbackMode && sttAvailable && (
+            <button
+              type="button"
+              onClick={handleToggleFallbackRecording}
+              title={isRecording ? 'إيقاف الإملاء الصوتي' : 'إملاء صوتي'}
+              aria-label={isRecording ? 'إيقاف الإملاء الصوتي' : 'بدء الإملاء الصوتي'}
+              className={`flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-xl transition ${
+                isRecording
+                  ? 'bg-rose-600 text-white hover:bg-rose-700'
+                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700'
+              }`}
+            >
+              {isRecording ? (
+                <Square className="h-4 w-4 fill-current" />
+              ) : (
+                <Mic className="h-4 w-4" />
+              )}
+            </button>
+          )}
 
           <button
             type="button"

@@ -152,15 +152,54 @@ function base64Int16ToFloat32(base64: string): Float32Array {
 
 export async function fetchAssistantLiveStatus(): Promise<AssistantLiveStatusInfo | null> {
   if (typeof window === 'undefined' || typeof fetch !== 'function') return null;
+
+  let controller: AbortController | null = null;
+  let timerId: number | null = null;
+
   try {
+    if (typeof AbortController !== 'undefined') {
+      controller = new AbortController();
+      timerId = window.setTimeout(() => {
+        try {
+          controller?.abort();
+        } catch {
+          // ignore
+        }
+      }, 3500);
+    }
+
     const res = await fetch('/api/assistant/live/status', {
       method: 'GET',
       cache: 'no-store',
+      headers: { Accept: 'application/json' },
+      ...(controller ? { signal: controller.signal } : {}),
     });
+
     if (!res.ok) return null;
-    return (await res.json()) as AssistantLiveStatusInfo;
+
+    // Cloudflare assets-only SPA returns index.html with 200 OK instead of 404.
+    // Always verify Content-Type before calling res.json().
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (!contentType.includes('application/json')) return null;
+
+    const data: unknown = await res.json();
+    if (!data || typeof data !== 'object') return null;
+    const rec = data as Partial<AssistantLiveStatusInfo>;
+    if (rec.ok !== true || rec.available !== true || typeof rec.wsPath !== 'string') {
+      return null;
+    }
+
+    return rec as AssistantLiveStatusInfo;
   } catch {
     return null;
+  } finally {
+    if (timerId !== null) {
+      try {
+        window.clearTimeout(timerId);
+      } catch {
+        // ignore
+      }
+    }
   }
 }
 
