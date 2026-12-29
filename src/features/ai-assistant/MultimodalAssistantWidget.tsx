@@ -305,7 +305,11 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
 
   useEffect(() => {
     if (isOpen && viewMode === 'chat') {
-      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+      try {
+        messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+      } catch {
+        // ignore restricted WebView scroll API quirks
+      }
     }
   }, [messages, isOpen, viewMode]);
 
@@ -447,10 +451,19 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
     }
 
     if (!getIdTokenRef.current || !liveClientSupported || liveServerAvailable === false) {
+      if (!sttAvailable) {
+        setViewMode('chat');
+        setVoiceNotice(
+          !getIdTokenRef.current
+            ? 'البث الصوتي المباشر يتطلب تسجيل الدخول، والمتصفح لا يدعم الإملاء الصوتي — يمكنك الكتابة مباشرة أدناه.'
+            : 'البث الصوتي المباشر غير متاح على هذه الاستضافة الساكنة، والمتصفح لا يدعم الإملاء الصوتي — يمكنك الكتابة واستخدام الأدوات المحلية مباشرة.'
+        );
+        return;
+      }
       setVoiceNotice(
         !getIdTokenRef.current
           ? 'الجلسة الصوتية المباشرة تتطلب تسجيل الدخول — يمكنك الكتابة أو استخدام الإملاء الصوتي.'
-          : 'الجلسة الصوتية المباشرة غير متاحة على هذه الاستضافة حالياً — تم تفعيل الوضع البديل تلقائياً.'
+          : 'البث الصوتي المباشر غير متاح على هذه الاستضافة الساكنة — تم تفعيل الإملاء الصوتي والكتابة تلقائياً.'
       );
       startFallbackStt();
       return;
@@ -471,8 +484,9 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
       checkLiveStatus = mod.fetchAssistantLiveStatus;
     } catch {
       setLiveServerAvailable(false);
-      setVoiceNotice('تعذر تحميل وحدة الصوت المباشر — تم التحويل تلقائياً للوضع البديل.');
-      startFallbackStt();
+      setViewMode('chat');
+      setVoiceNotice('تعذر تحميل وحدة الصوت المباشر — تم التحويل تلقائياً إلى الوضع الكتابي والأدوات المحلية.');
+      if (sttAvailable) startFallbackStt();
       return;
     }
 
@@ -482,8 +496,13 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
       const status = await checkLiveStatus();
       if (!status?.ok || !status.available) {
         setLiveServerAvailable(false);
-        setVoiceNotice('البث الصوتي المباشر غير متاح على هذه الاستضافة — تم تفعيل الإملاء الصوتي والكتابة تلقائياً.');
-        startFallbackStt();
+        setViewMode('chat');
+        setVoiceNotice(
+          sttAvailable
+            ? 'البث الصوتي المباشر غير متاح على هذه الاستضافة الساكنة — يمكنك الكتابة أو الإملاء الصوتي مباشرة.'
+            : 'البث الصوتي المباشر غير متاح على هذه الاستضافة الساكنة — تم تفعيل وضع الكتابة والأدوات المحلية.'
+        );
+        if (sttAvailable) startFallbackStt();
         return;
       }
       setLiveServerAvailable(true);
@@ -720,16 +739,70 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
     };
 
     if (liveClientRef.current?.isActive()) {
-      setMessages((prev) => [...prev, userMsg]);
-      liveClientRef.current.sendText(combined);
-      setDraftText('');
-      setInterimText('');
-      setLastInputChannel('text');
-      return;
+      const sentLive = liveClientRef.current.sendText(combined);
+      if (sentLive) {
+        setMessages((prev) => [...prev, userMsg]);
+        setDraftText('');
+        setInterimText('');
+        setLastInputChannel('text');
+        return;
+      }
+      // Socket closed or not OPEN during race window: stop stale live client and process locally
+      liveClientRef.current.stop();
+      setLiveState('idle');
+      setLiveServerAvailable(false);
     }
 
     const norm = normalizeAssistantInput(combined);
     const runtime = runtimeRef.current;
+
+    const runLocalTurn = (fallbackNote?: string) => {
+      try {
+        const output = processAssistantTurn({
+          text: combined,
+          channel,
+          context: liveContext,
+          slots,
+        });
+
+        const isStaticLimitFallback =
+          output.intent === 'unknown_or_unavailable' && liveServerAvailable === false;
+
+        const assistantMsg: AssistantMessage = {
+          id: makeMessageId('ast'),
+          sender: 'assistant',
+          channel,
+          title: isStaticLimitFallback
+            ? 'وضع المساعد المحلي'
+            : output.title,
+          text: isStaticLimitFallback
+            ? 'خدمة الذكاء الصوتي المباشر غير متاحة على هذه الاستضافة الساكنة. يمكنك حالياً السؤال عن: السائقين المتاحين، التسعيرة بين منطقتين، خطوط السير، رحلاتك، طلباتك، أو كتابة «مساعدة».'
+            : output.replyText,
+          bullets: output.bullets,
+          cards: output.cards,
+          clarifyingQuestion: output.clarifyingQuestion,
+          groundedSourceNote: fallbackNote || output.groundedSourceNote,
+          pendingConfirmation: output.pendingConfirmation,
+          confirmationStatus: output.pendingConfirmation ? 'pending' : undefined,
+          createdAt: new Date().toISOString(),
+        };
+
+        setMessages((prev) => [...prev, assistantMsg]);
+        setSlots(output.nextSlots);
+      } catch {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: makeMessageId('ast_err'),
+            sender: 'assistant',
+            channel,
+            title: 'تعذر معالجة الرسالة',
+            text: 'حدث خطأ محلي أثناء قراءة طلبك. أعد صياغة السؤال باختصار (مثل: «الأسعار من كريتر للمنصورة» أو «السائقين المتاحين»).',
+            createdAt: new Date().toISOString(),
+          },
+        ]);
+      }
+    };
 
     const pickProposalTool = (): { name: string; args: Record<string, unknown> } | null => {
       if (!runtime) return null;
@@ -776,7 +849,8 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
       setLastInputChannel('text');
       setIsFetchingCards(true);
 
-      void buildPendingConfirmationFromTool(proposalMatch.name, proposalMatch.args, runtime)
+      Promise.resolve()
+        .then(() => buildPendingConfirmationFromTool(proposalMatch.name, proposalMatch.args, runtime))
         .then((prop) => {
           if (prop.pendingConfirmation) {
             setMessages((prev) => [
@@ -809,17 +883,7 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
           }
         })
         .catch(() => {
-          setMessages((prev) => [
-            ...prev,
-            {
-              id: makeMessageId('ast_err'),
-              sender: 'assistant',
-              channel,
-              title: 'تعذر تجهيز الإجراء',
-              text: 'حدث خطأ أثناء التحقق من البيانات. يرجى المحاولة مجدداً.',
-              createdAt: new Date().toISOString(),
-            },
-          ]);
+          runLocalTurn('تعذر الوصول للبيانات السحابية — تم العرض من سياق الجلسة المحلي.');
         })
         .finally(() => {
           setIsFetchingCards(false);
@@ -861,12 +925,17 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
       setLastInputChannel('text');
       setIsFetchingCards(true);
 
-      void executeAssistantReadTool(readToolMatch.name, readToolMatch.args, runtime)
+      Promise.resolve()
+        .then(() => executeAssistantReadTool(readToolMatch.name, readToolMatch.args, runtime))
         .then((res) => {
+          if (!res.ok) {
+            runLocalTurn(
+              String(res.summaryForModel.error || res.groundedSourceNote || 'تعذر جلب البيانات المباشرة حالياً.')
+            );
+            return;
+          }
           const cardsText =
-            !res.ok
-              ? String((res.summaryForModel.error as string) || 'تعذر جلب البيانات المطلوبة حالياً.')
-              : res.cards.length > 0
+            res.cards.length > 0
               ? `تم جلب ${res.cards.length} سجل حقيقي وفق صلاحيات حسابك:`
               : readToolMatch.name === 'get_platform_summary'
               ? `ملخص التشغيل الحي: ${String(res.summaryForModel.approvedDrivers ?? 0)} سائق معتمد (${String(res.summaryForModel.availableDrivers ?? 0)} متاح)، ${String(res.summaryForModel.activeTrips ?? 0)} رحلة نشطة، ${String(res.summaryForModel.openRequests ?? 0)} طلب مفتوح.`
@@ -887,17 +956,7 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
           ]);
         })
         .catch(() => {
-          setMessages((prev) => [
-            ...prev,
-            {
-              id: makeMessageId('ast_err'),
-              sender: 'assistant',
-              channel,
-              title: 'تعذر تحديث البيانات',
-              text: 'تعذر الوصول إلى بيانات Firebase حالياً. تحقق من الاتصال وحاول مجدداً.',
-              createdAt: new Date().toISOString(),
-            },
-          ]);
+          runLocalTurn('تعذر الوصول إلى Firebase حالياً — تم الرد من البيانات المحمّلة في الجلسة.');
         })
         .finally(() => {
           setIsFetchingCards(false);
@@ -905,34 +964,12 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
       return;
     }
 
-    const output = processAssistantTurn({
-      text: combined,
-      channel,
-      context: liveContext,
-      slots,
-    });
-
-    const assistantMsg: AssistantMessage = {
-      id: makeMessageId('ast'),
-      sender: 'assistant',
-      channel,
-      title: output.title,
-      text: output.replyText,
-      bullets: output.bullets,
-      cards: output.cards,
-      clarifyingQuestion: output.clarifyingQuestion,
-      groundedSourceNote: output.groundedSourceNote,
-      pendingConfirmation: output.pendingConfirmation,
-      confirmationStatus: output.pendingConfirmation ? 'pending' : undefined,
-      createdAt: new Date().toISOString(),
-    };
-
-    setMessages((prev) => [...prev, userMsg, assistantMsg]);
-    setSlots(output.nextSlots);
+    setMessages((prev) => [...prev, userMsg]);
     setDraftText('');
     setInterimText('');
     setLastInputChannel('text');
-  }, [draftText, effectiveOnline, interimText, isRecording, lastInputChannel, liveContext, slots]);
+    runLocalTurn();
+  }, [draftText, effectiveOnline, interimText, isRecording, lastInputChannel, liveContext, liveServerAvailable, slots]);
 
   const handleToggleSpeak = useCallback(
     (msg: AssistantMessage) => {
