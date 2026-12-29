@@ -259,6 +259,31 @@ function extractAvailabilityTarget(normText: string): DriverAvailabilityStatus |
   return undefined;
 }
 
+export interface ExtractedRouteEntities {
+  origin?: { id: string; name: string };
+  destination?: { id: string; name: string };
+  vehicleType?: VehicleType;
+  availabilityTarget?: DriverAvailabilityStatus;
+  numericAmount?: number;
+  refId?: string;
+}
+
+export function extractRouteEntities(
+  rawText: string,
+  context: ScopedAssistantContext
+): ExtractedRouteEntities {
+  const norm = normalizeAssistantInput(rawText);
+  const { origin, destination } = extractOriginAndDestination(norm, context);
+  return {
+    origin,
+    destination,
+    vehicleType: extractVehicleType(norm),
+    availabilityTarget: extractAvailabilityTarget(norm),
+    numericAmount: extractNumericAmount(norm),
+    refId: extractReferenceId(rawText),
+  };
+}
+
 function extractNumericAmount(normText: string): number | undefined {
   const matches = normText.match(/\b(\d{2,6})\b/g);
   if (!matches || matches.length === 0) return undefined;
@@ -1122,10 +1147,25 @@ export function processAssistantTurn(params: {
     }
   }
 
-  // Fallback: If user mentioned a known area, turn it into a helpful clarification instead of dead-end rejection
+  // Fallback: Do NOT guess a booking confirmation from a lone/ambiguous area mention.
+  // Explicitly disclose missing data and ask a clear clarifying question instead.
   if (nextSlots.originAreaName || nextSlots.destinationAreaName) {
     if (context.role === 'passenger') {
-      return buildBookTripConfirmation(context, nextSlots);
+      const areaLabel =
+        nextSlots.originAreaName && nextSlots.destinationAreaName
+          ? `${nextSlots.originAreaName} ↔ ${nextSlots.destinationAreaName}`
+          : nextSlots.originAreaName || nextSlots.destinationAreaName;
+      return {
+        intent: 'unknown_or_unavailable',
+        title: 'بيانات غير كافية للإجابة الدقيقة',
+        replyText: `ذكرت «${areaLabel}»، لكن لا تتوفر لدي إجابة مؤكدة على هذا السؤال بصيغته الحالية ولا أفترض تفاصيل غير متاحة.`,
+        clarifyingQuestion:
+          'هل تريد الاستعلام عن التسعيرة الرسمية لهذا المسار، أم تجهيز بطاقة تأكيد حجز رحلة؟',
+        groundedSourceNote: context.isOnline
+          ? 'لم يتم إنشاء أي حجز أو تخمين بيانات غير موثقة.'
+          : 'التطبيق غير متصل حالياً بالإنترنت ولا يمكن التحقق من البيانات المباشرة.',
+        nextSlots: { ...nextSlots, awaitingSlot: undefined },
+      };
     }
     return buildNonPassengerRouteGuidance(context, nextSlots);
   }
@@ -1135,8 +1175,10 @@ export function processAssistantTurn(params: {
     intent: 'unknown_or_unavailable',
     title: 'لم تتوفر بيانات مطابقة لهذا الطلب',
     replyText:
-      'عذراً، لم أجد بيانات مطابقة لهذا السؤال ضمن المعلومات المتاحة في حسابك داخل التطبيق حالياً. يمكنك طلب حجز أو الاستفسار عن منطقة أو كتابة «مساعدة» لعرض الأوامر المتاحة.',
-    groundedSourceNote: 'لا يتم اختلاق أي إجابة غير مسندة بسياق الحساب النشط.',
+      'عذراً، لا تتوفر لدي بيانات مؤكدة للإجابة على هذا السؤال ضمن حسابك حالياً، ولا أقدّم تخمينات غير موثقة. يمكنك السؤال عن: السائقين المتاحين، التسعيرة الرسمية بين منطقتين، خطوط السير، رحلاتك، طلباتك، أو طلب حجز رحلة مع تحديد الانطلاق والوجهة.',
+    groundedSourceNote: context.isOnline
+      ? 'لا يتم اختلاق أي إجابة غير مسندة بسياق الحساب النشط.'
+      : 'التطبيق غير متصل حالياً بالإنترنت ولا يمكن تحديث البيانات المباشرة.',
     nextSlots,
   };
 }
@@ -1281,7 +1323,7 @@ function buildBookTripConfirmation(
     return {
       intent: 'mutate_book_trip',
       title: 'تجهيز طلب رحلة جديدة',
-      replyText: 'لن أنفذ أي حجز إلا بعد تأكيدك الصريح.',
+      replyText: 'لن أنفذ أي حجز إلا بعد تأكيدك الصريح. يرجى استكمال بيانات المسار لتجهيز بطاقة التأكيد الحقيقية.',
       clarifyingQuestion:
         awaiting === 'origin'
           ? 'من أي منطقة تريد الانطلاق؟'
@@ -1290,38 +1332,41 @@ function buildBookTripConfirmation(
     };
   }
 
-  const matchedRule = findMatchingPricingRules(
-    context.publishedPricing,
-    slots.originAreaId,
-    slots.destinationAreaId,
-    slots.originAreaName,
-    slots.destinationAreaName,
-    slots.vehicleType
-  )[0];
+  if (!context.isOnline) {
+    return {
+      intent: 'mutate_book_trip',
+      title: 'تعذّر تجهيز الحجز دون اتصال',
+      replyText:
+        'لا يوجد اتصال بالإنترنت حالياً للتحقق من السائقين المتاحين والتسعيرة الرسمية، لذلك لن أُنشئ بطاقة حجز غير موثقة.',
+      groundedSourceNote: 'التطبيق غير متصل بالإنترنت حالياً.',
+      nextSlots: { ...slots, lastIntent: 'mutate_book_trip', awaitingSlot: undefined },
+    };
+  }
+
+  const pricingNote = !context.availabilityFlags.pricingLoaded
+    ? 'التسعيرة الرسمية غير محمّلة حالياً في الجلسة.'
+    : (() => {
+        const matchedRule = findMatchingPricingRules(
+          context.publishedPricing,
+          slots.originAreaId,
+          slots.destinationAreaId,
+          slots.originAreaName,
+          slots.destinationAreaName,
+          slots.vehicleType
+        )[0];
+        return matchedRule
+          ? `التسعيرة المنشورة: ${formatYer(matchedRule.minFareYer || matchedRule.baseFareYer)}`
+          : 'لا توجد قاعدة تسعيرة رسمية منشورة حالياً لهذا المسار.';
+      })();
 
   const vType: VehicleType = slots.vehicleType || 'taxi';
-  const est = matchedRule ? formatYer(matchedRule.minFareYer || matchedRule.baseFareYer) : 'غير محددة';
-
-  const pendingConfirmation: PendingConfirmationAction = {
-    id: createActionId('act_book'),
-    type: 'book_trip',
-    title: 'تأكيد إرسال طلب رحلة',
-    summary: `من ${slots.originAreaName} إلى ${slots.destinationAreaName} • المركبة: ${vehicleLabel(vType)} • التسعيرة المنشورة: ${est}`,
-    roleScope: 'passenger',
-    payload: {
-      originAreaId: slots.originAreaId || '',
-      originAreaName: slots.originAreaName,
-      destinationAreaId: slots.destinationAreaId || '',
-      destinationAreaName: slots.destinationAreaName,
-      vehicleType: vType,
-    },
-  };
 
   return {
     intent: 'mutate_book_trip',
-    title: 'مراجعة وتأكيد طلب الرحلة',
-    replyText: 'جهزت لك تفاصيل الطلب. لن يتم إرسال أي حجز حتى تضغط «تأكيد التنفيذ».',
-    pendingConfirmation,
+    title: 'تعذّر تجهيز بطاقة حجز مباشرة حالياً',
+    replyText: `المسار المطلوب: ${slots.originAreaName} ← ${slots.destinationAreaName} (${vehicleLabel(vType)}). ${pricingNote} لم تتوفر بيانات سائق معتمد متاح من الخادم في هذه اللحظة لتجهيز بطاقة حجز فعلية.`,
+    clarifyingQuestion: 'أعد إرسال طلب الحجز بصيغة «احجز لي من [المنطقة] إلى [المنطقة]» عند توفر الاتصال، أو اختر سائقاً من صفحة الحجز الرئيسية.',
+    groundedSourceNote: 'لم يتم إنشاء أي بطاقة حجز غير قابلة للتنفيذ أو اختلاق سعر أو سائق.',
     nextSlots: { ...slots, lastIntent: 'mutate_book_trip', awaitingSlot: undefined },
   };
 }
@@ -1334,46 +1379,22 @@ function buildCancelTripConfirmation(
     return {
       intent: 'mutate_cancel_trip',
       title: 'بيانات الرحلات غير متاحة',
-      replyText: 'لا يمكنني تحديد الرحلة المراد إلغاؤها لأن قائمة رحلاتك غير محملة حالياً.',
+      replyText: 'لا يمكنني تحديد الرحلة المراد إلغاؤها لأن قائمة رحلاتك غير محملة حالياً، ولا أفترض وجود طلب لإلغائه.',
+      groundedSourceNote: context.isOnline
+        ? 'المصدر: بيانات الرحلات في الجلسة (غير محملة).'
+        : 'التطبيق يعمل حالياً دون اتصال بالإنترنت.',
       nextSlots: slots,
     };
   }
 
-  const target =
-    context.activeTrips.find(
-      (t) => slots.targetTripId && (t.id === slots.targetTripId || t.tripCode === slots.targetTripId)
-    ) || (context.activeTrips.length === 1 ? context.activeTrips[0] : undefined);
-
-  if (!target) {
-    return {
-      intent: 'mutate_cancel_trip',
-      title: 'تحديد الرحلة للإلغاء',
-      replyText:
-        context.activeTrips.length === 0
-          ? 'لا توجد لديك رحلة نشطة حالياً لإلغائها.'
-          : 'لديك أكثر من رحلة نشطة حالياً.',
-      clarifyingQuestion:
-        context.activeTrips.length > 1
-          ? `أي رحلة تقصد؟ (${context.activeTrips.map((t) => t.tripCode || t.id).join(' / ')})`
-          : undefined,
-      nextSlots: { ...slots, lastIntent: 'mutate_cancel_trip', awaitingSlot: 'trip_id' },
-    };
-  }
-
-  const pendingConfirmation: PendingConfirmationAction = {
-    id: createActionId('act_cancel'),
-    type: 'cancel_trip',
-    title: 'تأكيد إلغاء الرحلة',
-    summary: `إلغاء الرحلة ${target.tripCode || target.id}: ${target.originAreaName} → ${target.destinationAreaName}`,
-    roleScope: 'passenger',
-    payload: { tripId: target.id },
-  };
-
   return {
     intent: 'mutate_cancel_trip',
-    title: 'مراجعة إلغاء الرحلة',
-    replyText: 'يرجى تأكيد إلغاء الرحلة التالية قبل التنفيذ.',
-    pendingConfirmation,
+    title: 'إلغاء طلب رحلة',
+    replyText:
+      context.activeTrips.length === 0
+        ? 'لا توجد لديك رحلة نشطة حالياً لإلغائها.'
+        : 'لإلغاء طلب رحلة معلّق عبر بطاقة تأكيد موثقة، اكتب «إلغاء طلبي» أثناء الاتصال بالإنترنت، أو ألغِ الرحلة مباشرة من صفحة رحلاتك.',
+    groundedSourceNote: 'تم منع عرض بطاقة إلغاء غير مربوطة بتنفيذ فعلي على الخادم.',
     nextSlots: { ...slots, lastIntent: 'mutate_cancel_trip', awaitingSlot: undefined },
   };
 }
@@ -1386,7 +1407,7 @@ function buildToggleAvailabilityConfirmation(
     status === 'available' ? 'متاح' : status === 'busy' ? 'مشغول' : 'غير متصل';
   const pendingConfirmation: PendingConfirmationAction = {
     id: createActionId('act_avail'),
-    type: 'toggle_availability',
+    type: 'driver_toggle_availability',
     title: 'تأكيد تحديث حالة التوفر',
     summary: `تحويل حالتك على الخريطة إلى: ${statusAr}`,
     roleScope: 'driver',
@@ -1413,11 +1434,11 @@ function buildUpdateDriverPriceConfirmation(
 ): AssistantTurnOutput {
   const pendingConfirmation: PendingConfirmationAction = {
     id: createActionId('act_price'),
-    type: 'update_driver_price',
+    type: 'driver_update_default_price',
     title: 'تأكيد تعديل السعر الافتراضي',
     summary: `تحديث سعرك الافتراضي إلى: ${formatYer(priceYer)}`,
     roleScope: 'driver',
-    payload: { defaultPrice: priceYer },
+    payload: { priceYer },
   };
 
   return {
@@ -1463,11 +1484,15 @@ function buildAcceptRequestConfirmation(
 
   const pendingConfirmation: PendingConfirmationAction = {
     id: createActionId('act_accept'),
-    type: 'accept_request',
+    type: 'driver_accept_request',
     title: 'تأكيد قبول الطلب',
     summary: `قبول الطلب ${target.id}: ${target.originAreaName} → ${target.destinationAreaName}`,
     roleScope: 'driver',
-    payload: { requestId: target.id },
+    payload: {
+      requestId: target.id,
+      proposedFareYer: target.estimatedFareYer,
+      note: '',
+    },
   };
 
   return {
@@ -1495,29 +1520,16 @@ function buildAdminDispatchConfirmation(
       replyText:
         pending.length === 0
           ? 'لا توجد طلبات معلقة في ملخص التوجيه حالياً.'
-          : 'حدد رقم الطلب المراد تجهيز توجيهه.',
-      clarifyingQuestion:
-        pending.length > 1
-          ? `أي طلب تريد توجيهه؟ (${pending.slice(0, 4).map((r) => r.id).join(' / ')})`
-          : undefined,
+          : 'حدد رقم الطلب المراد متابعة توجيهه من لوحة العمليات.',
       nextSlots: { ...slots, lastIntent: 'mutate_admin_dispatch', awaitingSlot: 'request_id' },
     };
   }
 
-  const pendingConfirmation: PendingConfirmationAction = {
-    id: createActionId('act_dispatch'),
-    type: 'admin_dispatch',
-    title: 'تأكيد إجراء التوجيه الإداري',
-    summary: `توجيه الطلب ${target.id}: ${target.originAreaName} → ${target.destinationAreaName}`,
-    roleScope: 'admin',
-    payload: { requestId: target.id },
-  };
-
   return {
     intent: 'mutate_admin_dispatch',
-    title: 'مراجعة إجراء التوجيه',
-    replyText: 'لن يتم تنفيذ أي تعديل إداري إلا بعد تأكيدك الصريح.',
-    pendingConfirmation,
+    title: 'التوجيه الإداري يتم من لوحة التحكم',
+    replyText: `الطلب ${target.id} (${target.originAreaName} → ${target.destinationAreaName}) معلّق حالياً، لكن تنفيذ التوجيه الإداري غير متاح من الوضع المحلي للمساعد ويتم مباشرة عبر لوحة إدارة التوجيه.`,
+    groundedSourceNote: 'تم منع إنشاء بطاقة تأكيد غير مربوطة بتنفيذ فعلي على الخادم.',
     nextSlots: { ...slots, lastIntent: 'mutate_admin_dispatch', awaitingSlot: undefined },
   };
 }

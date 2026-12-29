@@ -23,8 +23,13 @@ import {
   buildPendingConfirmationFromTool,
   executeConfirmedAssistantAction,
   isProposalToolName,
+  SUPPORTED_CONFIRMATION_ACTION_TYPES,
 } from './confirmedActions';
-import { normalizeAssistantInput, processAssistantTurn } from './intentPipeline';
+import {
+  extractRouteEntities,
+  normalizeAssistantInput,
+  processAssistantTurn,
+} from './intentPipeline';
 import type {
   AssistantLiveClientController,
   AssistantLiveConnectionState,
@@ -770,25 +775,43 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
           slots,
         });
 
+        const safePendingConfirmation =
+          output.pendingConfirmation &&
+          SUPPORTED_CONFIRMATION_ACTION_TYPES.has(output.pendingConfirmation.type)
+            ? output.pendingConfirmation
+            : undefined;
+
         const isStaticLimitFallback =
-          output.intent === 'unknown_or_unavailable' && liveServerAvailable === false;
+          output.intent === 'unknown_or_unavailable' &&
+          (liveServerAvailable === false || !effectiveOnline) &&
+          !output.clarifyingQuestion;
+
+        const baseReply = isStaticLimitFallback
+          ? !effectiveOnline
+            ? 'أنت غير متصل بالإنترنت حالياً ولا يمكن التحقق من البيانات المباشرة أو تخمين أي معلومة. يمكنك حالياً عرض ما هو محمّل في جلستك فقط أو إعادة المحاولة عند عودة الاتصال.'
+            : 'خدمة الذكاء الصوتي المباشر غير متاحة على هذه الاستضافة الساكنة، ولا تتوفر لدي إجابة مؤكدة لهذا السؤال بصيغته الحالية دون تخمين. يمكنك حالياً السؤال عن: السائقين المتاحين، التسعيرة الرسمية بين منطقتين، خطوط السير، رحلاتك، طلباتك، أو طلب حجز رحلة (مثال: «احجز لي من كريتر إلى المنصورة»).'
+          : output.replyText;
+
+        const replyText = fallbackNote
+          ? `تنبيه نقص البيانات: ${fallbackNote}\n${baseReply}`
+          : baseReply;
 
         const assistantMsg: AssistantMessage = {
           id: makeMessageId('ast'),
           sender: 'assistant',
           channel,
           title: isStaticLimitFallback
-            ? 'وضع المساعد المحلي'
+            ? !effectiveOnline
+              ? 'تعذّر التحقق دون اتصال'
+              : 'وضع المساعد المحلي (دون تخمين)'
             : output.title,
-          text: isStaticLimitFallback
-            ? 'خدمة الذكاء الصوتي المباشر غير متاحة على هذه الاستضافة الساكنة. يمكنك حالياً السؤال عن: السائقين المتاحين، التسعيرة بين منطقتين، خطوط السير، رحلاتك، طلباتك، أو كتابة «مساعدة».'
-            : output.replyText,
+          text: replyText,
           bullets: output.bullets,
           cards: output.cards,
           clarifyingQuestion: output.clarifyingQuestion,
           groundedSourceNote: fallbackNote || output.groundedSourceNote,
-          pendingConfirmation: output.pendingConfirmation,
-          confirmationStatus: output.pendingConfirmation ? 'pending' : undefined,
+          pendingConfirmation: safePendingConfirmation,
+          confirmationStatus: safePendingConfirmation ? 'pending' : undefined,
           createdAt: new Date().toISOString(),
         };
 
@@ -802,7 +825,7 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
             sender: 'assistant',
             channel,
             title: 'تعذر معالجة الرسالة',
-            text: 'حدث خطأ محلي أثناء قراءة طلبك. أعد صياغة السؤال باختصار (مثل: «الأسعار من كريتر للمنصورة» أو «السائقين المتاحين»).',
+            text: 'حدث خطأ محلي أثناء قراءة طلبك. أعد صياغة السؤال باختصار (مثل: «الأسعار من كريتر للمنصورة» أو «احجز لي من المعلا إلى خور مكسر»).',
             createdAt: new Date().toISOString(),
           },
         ]);
@@ -810,39 +833,106 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
     };
 
     const pickProposalTool = (): { name: string; args: Record<string, unknown> } | null => {
-      if (!runtime) return null;
+      if (!runtime || !runtime.currentUser || !effectiveOnline) return null;
+
       if (/(علم|تعليم|اقرا|قراءه).*(اشعار|اشعارات|التنبيهات)/.test(norm)) {
         return { name: 'propose_mark_notifications_read', args: { all: true } };
       }
-      if (runtime.currentUser?.role === 'driver') {
-        if (/(خليني|اجعلني|حول حالتي|حالتي)\s*(متاح|شغال)/.test(norm)) {
+
+      const entities = extractRouteEntities(combined, liveContext);
+
+      if (runtime.currentUser.role === 'driver') {
+        if (/(خليني|اجعلني|خلي|حول|غير|عدل|حدث|ضبط).*(متاح|شغال|جاهز)/.test(norm)) {
           return { name: 'propose_driver_availability', args: { availabilityStatus: 'available' } };
         }
-        if (/(خليني|اجعلني|حول حالتي|حالتي)\s*(مشغول)/.test(norm)) {
+        if (/(خليني|اجعلني|خلي|حول|غير|عدل|حدث|ضبط).*(مشغول)/.test(norm)) {
           return { name: 'propose_driver_availability', args: { availabilityStatus: 'busy' } };
         }
-        if (/(خليني|اجعلني|حول حالتي|حالتي)\s*(غير متصل|مغلق|غير متاح)/.test(norm)) {
+        if (/(خليني|اجعلني|خلي|حول|غير|عدل|حدث|ضبط).*(غير متصل|مغلق|غير متاح|ايقاف)/.test(norm)) {
           return { name: 'propose_driver_availability', args: { availabilityStatus: 'offline' } };
         }
-        const priceMatch = norm.match(/(?:غير|عدل|حدث|سعري|السعر).*?(\d{2,6})/);
-        if (priceMatch && /(سعر|سعري|التسعيره)/.test(norm)) {
+        const priceMatch = norm.match(/(?:غير|عدل|حدث|ارفع|خفض|خلي|ضبط|سعري|السعر).*?(\d{2,6})/);
+        if (priceMatch && /(سعر|سعري|التسعيره|الاجره)/.test(norm)) {
           return { name: 'propose_driver_default_price', args: { priceYer: Number(priceMatch[1]) } };
         }
-        if (/(اقبل|قبول)\s*(الطلب|طلب)/.test(norm)) {
-          return { name: 'propose_driver_accept_request', args: {} };
+        if (/(اقبل|قبول|اعتمد|خذ)\s*(الطلب|طلب|المشوار)/.test(norm)) {
+          return {
+            name: 'propose_driver_accept_request',
+            args: entities.refId ? { requestId: entities.refId } : {},
+          };
         }
-        if (/(ارفض|رفض)\s*(الطلب|طلب)/.test(norm)) {
-          return { name: 'propose_driver_reject_request', args: {} };
+        if (/(ارفض|رفض)\s*(الطلب|طلب|المشوار)/.test(norm)) {
+          return {
+            name: 'propose_driver_reject_request',
+            args: entities.refId ? { requestId: entities.refId } : {},
+          };
         }
       }
-      if (runtime.currentUser?.role === 'passenger') {
-        if (/(الغاء|الغي|كنسل).*(مقعد|حجز مشترك|المشترك)/.test(norm)) {
+
+      if (runtime.currentUser.role === 'passenger') {
+        if (/(الغاء|الغي|الغ|كنسل).*(مقعد|حجز مشترك|المشترك)/.test(norm)) {
           return { name: 'propose_cancel_shared_booking', args: {} };
         }
-        if (/(الغاء|الغي|كنسل).*(الطلب|طلبي|طلب الرحله)/.test(norm)) {
-          return { name: 'propose_cancel_trip_request', args: {} };
+        if (/(الغاء|الغي|الغ|كنسل).*(الطلب|طلبي|طلب الرحله|رحلتي|الحجز)/.test(norm)) {
+          return {
+            name: 'propose_cancel_trip_request',
+            args: entities.refId ? { requestId: entities.refId } : {},
+          };
+        }
+
+        const isSharedSeatBooking =
+          /(احجز|حجز|اطلب|اريد|خذ|ثبت)/.test(norm) &&
+          /(مقعد|مشترك|خط مشترك|مقاعد)/.test(norm);
+        if (isSharedSeatBooking) {
+          const originName = entities.origin?.name;
+          const destName = entities.destination?.name;
+          return {
+            name: 'propose_book_shared_seat',
+            args: {
+              ...(originName ? { originArea: originName } : {}),
+              ...(destName ? { destinationArea: destName } : {}),
+            },
+          };
+        }
+
+        const wantsTripBooking =
+          /(احجز|حجز|اطلب|طلب رحله|طلب مشوار|اريد سياره|اريد مشوار|اريد باص|اريد رحله|اريد تاكسي|وديني|وصلني|اروح|توصيل الي)/.test(
+            norm
+          );
+        const isCompletingBookSlots =
+          slots.lastIntent === 'mutate_book_trip' &&
+          (slots.awaitingSlot === 'origin' || slots.awaitingSlot === 'destination') &&
+          Boolean(entities.origin || entities.destination);
+
+        if (wantsTripBooking || isCompletingBookSlots) {
+          const originAreaName =
+            slots.awaitingSlot === 'origin' && entities.origin && !entities.destination
+              ? entities.origin.name
+              : entities.origin?.name ||
+                (slots.lastIntent === 'mutate_book_trip' ? slots.originAreaName : undefined);
+          const destinationAreaName =
+            slots.awaitingSlot === 'destination' && (entities.destination || entities.origin)
+              ? (entities.destination || entities.origin)!.name
+              : entities.destination?.name ||
+                (slots.lastIntent === 'mutate_book_trip' ? slots.destinationAreaName : undefined);
+
+          if (originAreaName && destinationAreaName) {
+            const paxMatch = norm.match(/(\d{1,2})\s*(?:ركاب|راكب|اشخاص|شخص|مقاعد|مقعد)/);
+            return {
+              name: 'propose_create_trip_request',
+              args: {
+                originArea: originAreaName,
+                destinationArea: destinationAreaName,
+                ...(entities.vehicleType || slots.vehicleType
+                  ? { vehicleType: entities.vehicleType || slots.vehicleType }
+                  : {}),
+                ...(paxMatch ? { passengersCount: Number(paxMatch[1]) } : {}),
+              },
+            };
+          }
         }
       }
+
       return null;
     };
 
@@ -858,6 +948,14 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
         .then(() => buildPendingConfirmationFromTool(proposalMatch.name, proposalMatch.args, runtime))
         .then((prop) => {
           if (prop.pendingConfirmation) {
+            setSlots((prev) => ({
+              ...prev,
+              lastIntent:
+                proposalMatch.name === 'propose_create_trip_request'
+                  ? 'mutate_book_trip'
+                  : prev.lastIntent,
+              awaitingSlot: undefined,
+            }));
             setMessages((prev) => [
               ...prev,
               {
@@ -865,7 +963,7 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
                 sender: 'assistant',
                 channel,
                 title: prop.pendingConfirmation!.title,
-                text: 'يرجى مراجعة التفاصيل أدناه والضغط على «تأكيد التنفيذ» لإتمام العملية، أو «إلغاء» للتراجع.',
+                text: 'يرجى مراجعة التفاصيل أدناه والضغط على «تأكيد التنفيذ» لإتمام العملية فعلياً، أو «إلغاء» للتراجع.',
                 pendingConfirmation: prop.pendingConfirmation,
                 confirmationStatus: 'pending',
                 groundedSourceNote: prop.groundedSourceNote,
@@ -880,7 +978,7 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
                 sender: 'assistant',
                 channel,
                 title: 'لا يمكن تجهيز بطاقة التأكيد',
-                text: String(prop.summaryForModel.error || 'تعذر تجهيز الإجراء حالياً.'),
+                text: String(prop.summaryForModel.error || 'تعذر تجهيز الإجراء حالياً لعدم توفر بيانات مكتملة.'),
                 groundedSourceNote: prop.groundedSourceNote,
                 createdAt: new Date().toISOString(),
               },
@@ -888,7 +986,7 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
           }
         })
         .catch(() => {
-          runLocalTurn('تعذر الوصول للبيانات السحابية — تم العرض من سياق الجلسة المحلي.');
+          runLocalTurn('تعذر الوصول إلى البيانات المباشرة على الخادم لتجهيز بطاقة التأكيد.');
         })
         .finally(() => {
           setIsFetchingCards(false);
@@ -923,7 +1021,18 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
     };
 
     const readToolMatch = pickReadTool();
-    if (readToolMatch && runtime && effectiveOnline) {
+    if (readToolMatch && runtime) {
+      if (!effectiveOnline) {
+        setMessages((prev) => [...prev, userMsg]);
+        setDraftText('');
+        setInterimText('');
+        setLastInputChannel('text');
+        runLocalTurn(
+          'أنت غير متصل بالإنترنت حالياً، لذلك تعذّر جلب البيانات المباشرة من Firebase ولن يتم تخمين أي معلومة.'
+        );
+        return;
+      }
+
       setMessages((prev) => [...prev, userMsg]);
       setDraftText('');
       setInterimText('');
@@ -961,7 +1070,7 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
           ]);
         })
         .catch(() => {
-          runLocalTurn('تعذر الوصول إلى Firebase حالياً — تم الرد من البيانات المحمّلة في الجلسة.');
+          runLocalTurn('تعذر الوصول إلى Firebase حالياً لجلب البيانات المباشرة — المعروض أدناه يقتصر على ما هو محمّل في جلستك فقط.');
         })
         .finally(() => {
           setIsFetchingCards(false);

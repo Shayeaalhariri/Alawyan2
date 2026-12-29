@@ -992,6 +992,18 @@ export async function executeConfirmedAssistantAction(
         return { ok: true, message: 'تم تعليم جميع الإشعارات كمقروءة بنجاح.' };
       }
 
+      case 'book_trip':
+      case 'cancel_trip':
+      case 'toggle_availability':
+      case 'update_driver_price':
+      case 'accept_request':
+      case 'admin_dispatch':
+        return {
+          ok: false,
+          message:
+            'هذه البطاقة بصيغة قديمة وغير مربوطة بالمسار الفعلي للحجز أو التنفيذ. يرجى إعادة إرسال طلبك (مثل: «احجز لي من كريتر إلى المنصورة») لتوليد بطاقة تأكيد موثقة ومربوطة بالخادم.',
+        };
+
       default:
         return { ok: false, message: 'هذا الإجراء غير مدعوم حالياً.' };
     }
@@ -1003,3 +1015,16 @@ export async function executeConfirmedAssistantAction(
     };
   }
 }
+
+export const SUPPORTED_CONFIRMATION_ACTION_TYPES = new Set<string>([
+  'create_trip_request',
+  'cancel_trip_request',
+  'book_shared_seat',
+  'cancel_shared_booking',
+  'create_complaint',
+  'driver_toggle_availability',
+  'driver_update_default_price',
+  'driver_accept_request',
+  'driver_reject_request',
+  'mark_notifications_read',
+]);
