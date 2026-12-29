@@ -1431,7 +1431,36 @@ function AppContent() {
       )}
         </>
       )}
-        <MultimodalAssistantWidget contextInput={{ currentUser: profile, moderatorRecord, myDriverRecord, isOnline, areas }} />
+        <MultimodalAssistantWidget
+          contextInput={{
+            currentUser: profile,
+            moderatorRecord,
+            myDriverRecord,
+            isOnline,
+            areas,
+            pricingRules,
+            drivers: approvedDrivers,
+          }}
+          readToolRuntime={{
+            currentUser: profile,
+            moderatorRecord,
+            myDriverRecord,
+            isOnline,
+            areas,
+            areaPlaces,
+            pricingRules,
+            approvedDrivers,
+            notifications,
+            conversations,
+            mySchedules,
+            driverAssignedSchedules,
+            openSchedules,
+            activeSection,
+          }}
+          getIdToken={() =>
+            firebaseUser ? firebaseUser.getIdToken() : Promise.resolve(null)
+          }
+        />
         </DashboardShell>
       </MediaPolicyProvider>
     </PriceVisibilityProvider>

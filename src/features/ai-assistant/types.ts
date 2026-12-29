@@ -9,6 +9,7 @@ import type {
   UserProfile,
   VehicleType,
 } from '../../types';
+import type { AssistantCard } from './readOnlyTools';
 
 export type AssistantScopeRole = 'passenger' | 'driver' | 'admin';
 
@@ -262,7 +263,17 @@ export type PendingMutationType =
   | 'toggle_availability'
   | 'update_driver_price'
   | 'accept_request'
-  | 'admin_dispatch';
+  | 'admin_dispatch'
+  | 'create_trip_request'
+  | 'cancel_trip_request'
+  | 'book_shared_seat'
+  | 'cancel_shared_booking'
+  | 'create_complaint'
+  | 'driver_toggle_availability'
+  | 'driver_update_default_price'
+  | 'driver_accept_request'
+  | 'driver_reject_request'
+  | 'mark_notifications_read';
 
 export interface PendingConfirmationAction {
   id: string;
@@ -280,6 +291,7 @@ export interface AssistantMessage {
   text: string;
   title?: string;
   bullets?: string[];
+  cards?: AssistantCard[];
   clarifyingQuestion?: string;
   groundedSourceNote?: string;
   pendingConfirmation?: PendingConfirmationAction;
@@ -300,6 +312,7 @@ export interface AssistantTurnOutput {
   replyText: string;
   title?: string;
   bullets?: string[];
+  cards?: AssistantCard[];
   clarifyingQuestion?: string;
   groundedSourceNote?: string;
   nextSlots: AssistantSlotState;

@@ -16,6 +16,7 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { GoogleGenAI } from '@google/genai';
 import { getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
+import { attachAssistantLiveBridge } from './server/assistantLiveBridge.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -2336,6 +2337,16 @@ async function startServer() {
       });
     }
   );
+
+  // Isolated Gemini Live voice assistant WebSocket bridge (/api/assistant/live)
+  attachAssistantLiveBridge({
+    app,
+    httpServer,
+    verifyIdToken: (idToken: string) => adminAuth.verifyIdToken(idToken),
+    getCallerStaffPermissions,
+    getUserDocAsUser: firestoreGetDocAsUser,
+    allowedOrigins: KNOWN_B2_CORS_ORIGINS,
+  });
 
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {

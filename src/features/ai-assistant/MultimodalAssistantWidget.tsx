@@ -1,22 +1,53 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
-  Bot,
   Check,
+  Hand,
+  MessageSquareText,
   Mic,
   MicOff,
   RefreshCw,
-  RotateCcw,
   Send,
   ShieldCheck,
   Square,
+  Trash2,
   Volume2,
   VolumeX,
   WifiOff,
   X,
 } from 'lucide-react';
-import { processAssistantTurn } from './intentPipeline';
+import { AssistantCardsList } from './AssistantCards';
+import {
+  buildPendingConfirmationFromTool,
+  executeConfirmedAssistantAction,
+  isProposalToolName,
+} from './confirmedActions';
+import { normalizeAssistantInput, processAssistantTurn } from './intentPipeline';
+import {
+  createAssistantLiveClient,
+  fetchAssistantLiveStatus,
+  isLiveAudioSupported,
+  type AssistantLiveClientController,
+  type AssistantLiveConnectionState,
+  type AssistantToolCall,
+} from './liveClient';
+import {
+  AlaWaynAssistantEmblem,
+  LiveVoiceStage,
+  type AssistantVisualVoiceState,
+} from './LiveVoiceStage';
 import { assembleScopedContext, loadScopedContextSafely } from './rbacContextAssembler';
+import {
+  executeAssistantReadTool,
+  type AssistantCard,
+  type AssistantReadToolRuntime,
+} from './readOnlyTools';
+import {
+  clearUserAssistantSession,
+  loadUserAssistantSession,
+  purgeOtherUserAssistantSessions,
+  saveUserAssistantSession,
+} from './sessionStorage';
 import {
   createSpeechRecognitionSession,
   isSttSupported,
@@ -36,6 +67,8 @@ import type {
 
 export interface MultimodalAssistantWidgetProps {
   contextInput: RawAssistantContextInput;
+  readToolRuntime?: AssistantReadToolRuntime;
+  getIdToken?: () => Promise<string | null>;
   contextLoader?: (signal: AbortSignal) => Promise<Partial<RawAssistantContextInput>>;
   onExecuteConfirmedAction?: (
     action: PendingConfirmationAction,
@@ -44,16 +77,18 @@ export interface MultimodalAssistantWidgetProps {
   defaultOpen?: boolean;
 }
 
+type AssistantViewMode = 'chat' | 'live';
+
 const ACTION_TIMEOUT_MS = 10000;
 
 function contextScopeLabelArabic(context: ScopedAssistantContext): string {
   if (context.role === 'admin') {
-    return context.actorRole === 'super_admin' ? 'نطاق مدير النظام' : 'نطاق مشرف مصرّح';
+    return context.actorRole === 'super_admin' ? 'مدير النظام' : 'مشرف مصرّح';
   }
   if (context.role === 'driver') {
-    return 'نطاق السائق';
+    return 'السائق';
   }
-  return context.isAuthenticated ? 'نطاق الراكب' : 'نطاق الزائر';
+  return context.isAuthenticated ? 'الراكب' : 'زائر';
 }
 
 function makeMessageId(prefix: string): string {
@@ -63,9 +98,9 @@ function makeMessageId(prefix: string): string {
 function createWelcomeMessage(context: ScopedAssistantContext): AssistantMessage {
   const scopeText =
     context.role === 'passenger'
-      ? 'أقدر أساعدك بحجز أو تجهيز مشوار، التسعيرة الرسمية المنشورة، توفر السائقين كأعداد عامة، ومتابعة رحلاتك وطلباتك فقط.'
+      ? 'أقدر أساعدك في البحث عن السائقين المتاحين، خطوط السير والمقاعد، الأسعار المعتمدة، ومتابعة رحلاتك وطلباتك.'
       : context.role === 'driver'
-      ? 'أقدر أساعدك بمتابعة حالة التوفر، تسعيرتك الافتراضية، طلباتك، وملخص رحلاتك الشخصية فقط.'
+      ? 'أقدر أساعدك في متابعة حالة التوفر، تعديل تسعيرتك الافتراضية، قبول أو رفض الطلبات، ومتابعة رحلاتك.'
       : context.actorRole === 'super_admin'
       ? 'أقدر أعرض لك الإحصائيات التشغيلية وملخص التوجيه المسموح بهما لحساب مدير النظام.'
       : 'أقدر أعرض لك الإحصائيات وملخص التوجيه المسموح بهما لصلاحيات جلستك فقط.';
@@ -74,33 +109,42 @@ function createWelcomeMessage(context: ScopedAssistantContext): AssistantMessage
     id: makeMessageId('welcome'),
     sender: 'assistant',
     channel: 'text',
-    title: `مساعد «على وين» — ${contextScopeLabelArabic(context)}`,
-    text: `${scopeText} يمكنك الكتابة أو استخدام الميكروفون ومراجعة النص قبل الإرسال.`,
-    groundedSourceNote: 'جميع الإجابات مرتبطة بنطاق حسابك النشط ولا يُنفّذ أي تعديل إلا بعد تأكيدك.',
+    title: `مساعد «على وين» · ${contextScopeLabelArabic(context)}`,
+    text: `${scopeText} اكتب سؤالك مباشرة بالأسفل، أو شغّل الجلسة الصوتية اختيارياً من شريط الأدوات.`,
+    groundedSourceNote: 'الإجابات مرتبطة بنطاق حسابك فقط ولا يُنفّذ أي تعديل إلا بعد تأكيدك.',
     createdAt: new Date().toISOString(),
   };
 }
 
 export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps> = ({
   contextInput,
+  readToolRuntime,
+  getIdToken,
   contextLoader,
   onExecuteConfirmedAction,
   defaultOpen = false,
 }) => {
-  const [isOpen, setIsOpen] = useState(defaultOpen);
-  const [liveContext, setLiveContext] = useState<ScopedAssistantContext>(() =>
-    assembleScopedContext(contextInput)
+  const initialContext = useMemo(() => assembleScopedContext(contextInput), []);
+  const initialSession = useMemo(
+    () => loadUserAssistantSession(initialContext.ownerUid, initialContext.role),
+    [initialContext.ownerUid, initialContext.role]
   );
+
+  const [isOpen, setIsOpen] = useState(defaultOpen);
+  const [viewMode, setViewMode] = useState<AssistantViewMode>('chat');
+  const [liveContext, setLiveContext] = useState<ScopedAssistantContext>(initialContext);
   const [isRefreshingContext, setIsRefreshingContext] = useState(false);
   const [contextNotice, setContextNotice] = useState<string | null>(null);
 
-  const [messages, setMessages] = useState<AssistantMessage[]>(() => [
-    createWelcomeMessage(assembleScopedContext(contextInput)),
-  ]);
-  const [slots, setSlots] = useState<AssistantSlotState>({});
+  const [messages, setMessages] = useState<AssistantMessage[]>(() =>
+    initialSession?.messages ?? [createWelcomeMessage(initialContext)]
+  );
+  const [slots, setSlots] = useState<AssistantSlotState>(() => initialSession?.slots ?? {});
+  const [confirmClearOpen, setConfirmClearOpen] = useState(false);
 
   const [draftText, setDraftText] = useState('');
   const [interimText, setInterimText] = useState('');
+  const [liveAssistantPreview, setLiveAssistantPreview] = useState('');
   const [lastInputChannel, setLastInputChannel] = useState<AssistantChannel>('text');
   const [isRecording, setIsRecording] = useState(false);
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
@@ -109,40 +153,144 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
   const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
 
+  const [liveState, setLiveState] = useState<AssistantLiveConnectionState>('idle');
+  const [liveServerAvailable, setLiveServerAvailable] = useState<boolean | null>(null);
+  const [isBrowserOnline, setIsBrowserOnline] = useState<boolean>(() =>
+    typeof navigator === 'undefined' ? true : navigator.onLine
+  );
+  const [inputAudioLevel, setInputAudioLevel] = useState(0);
+  const [outputAudioLevel, setOutputAudioLevel] = useState(0);
+  const [isFetchingCards, setIsFetchingCards] = useState(false);
+
   const sttRef = useRef<SpeechSessionController | null>(null);
+  const liveClientRef = useRef<AssistantLiveClientController | null>(null);
+  const runtimeRef = useRef<AssistantReadToolRuntime | undefined>(readToolRuntime);
+  const getIdTokenRef = useRef(getIdToken);
+  const activeLiveAstMsgIdRef = useRef<string | null>(null);
   const actionAbortRef = useRef<AbortController | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const activeScopeKeyRef = useRef<string>(
+    `${initialContext.ownerUid || 'guest'}:${initialContext.role}`
+  );
+
+  useEffect(() => {
+    runtimeRef.current = readToolRuntime;
+  }, [readToolRuntime]);
+
+  useEffect(() => {
+    getIdTokenRef.current = getIdToken;
+  }, [getIdToken]);
 
   const sttAvailable = useMemo(() => isSttSupported(), []);
   const ttsAvailable = useMemo(() => isTtsSupported(), []);
+  const liveClientSupported = useMemo(() => isLiveAudioSupported(), []);
 
-  // Re-assemble context strictly when inputs change
+  const effectiveOnline = liveContext.isOnline && isBrowserOnline;
+  const isFallbackMode =
+    !effectiveOnline ||
+    !getIdToken ||
+    !liveClientSupported ||
+    liveServerAvailable === false;
+
+  // Probe live WebSocket backend status when widget opens (automatic fallback detection)
+  useEffect(() => {
+    if (!isOpen || !effectiveOnline) return;
+    let cancelled = false;
+    void fetchAssistantLiveStatus().then((status) => {
+      if (cancelled) return;
+      setLiveServerAvailable(Boolean(status?.ok && status.available));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, effectiveOnline]);
+
+  // Listen to browser online/offline transitions for graceful fallback
+  useEffect(() => {
+    const onOnline = () => {
+      setIsBrowserOnline(true);
+      setVoiceNotice((prev) =>
+        prev && prev.includes('لا يوجد اتصال') ? null : prev
+      );
+    };
+    const onOffline = () => {
+      setIsBrowserOnline(false);
+      liveClientRef.current?.stop();
+      sttRef.current?.abort();
+      stopArabicSpeech();
+      activeLiveAstMsgIdRef.current = null;
+      setLiveState('idle');
+      setIsRecording(false);
+      setSpeakingMessageId(null);
+      setInputAudioLevel(0);
+      setOutputAudioLevel(0);
+      setVoiceNotice('انقطع الاتصال بالإنترنت — تم التحويل تلقائياً إلى الوضع النصي المحلي.');
+    };
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
+
+  // Re-assemble context strictly when inputs change & isolate per-user session history
   useEffect(() => {
     const nextCtx = assembleScopedContext(contextInput);
+    const nextScopeKey = `${nextCtx.ownerUid || 'guest'}:${nextCtx.role}`;
     setLiveContext((prev) => {
       const prevActor = prev.role === 'admin' ? prev.actorRole : '';
       const nextActor = nextCtx.role === 'admin' ? nextCtx.actorRole : '';
+      const prevScopeKey = `${prev.ownerUid || 'guest'}:${prev.role}`;
       if (
         prev.role !== nextCtx.role ||
         prev.ownerUid !== nextCtx.ownerUid ||
         prev.isAuthenticated !== nextCtx.isAuthenticated ||
-        prevActor !== nextActor
+        prevActor !== nextActor ||
+        prevScopeKey !== nextScopeKey
       ) {
-        setMessages([createWelcomeMessage(nextCtx)]);
-        setSlots({});
+        sttRef.current?.abort();
+        liveClientRef.current?.stop();
+        stopArabicSpeech();
+        activeLiveAstMsgIdRef.current = null;
+        setLiveState('idle');
+        setIsRecording(false);
+        setSpeakingMessageId(null);
+        setInterimText('');
+        setLiveAssistantPreview('');
+        setDraftText('');
+        setConfirmClearOpen(false);
+        setInputAudioLevel(0);
+        setOutputAudioLevel(0);
+
+        purgeOtherUserAssistantSessions(nextCtx.ownerUid, nextCtx.role);
+        const restored = loadUserAssistantSession(nextCtx.ownerUid, nextCtx.role);
+        setMessages(restored?.messages ?? [createWelcomeMessage(nextCtx)]);
+        setSlots(restored?.slots ?? {});
+        activeScopeKeyRef.current = nextScopeKey;
       }
       return nextCtx;
     });
   }, [contextInput]);
 
+  // Save current tab session strictly for the active user scope (never mixes accounts, zero audio)
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, isOpen]);
+    const currentKey = `${liveContext.ownerUid || 'guest'}:${liveContext.role}`;
+    if (activeScopeKeyRef.current !== currentKey) return;
+    saveUserAssistantSession(liveContext.ownerUid, liveContext.role, messages, slots);
+  }, [liveContext.ownerUid, liveContext.role, messages, slots]);
 
-  // Cleanup active speech & pending abort controllers on unmount
+  useEffect(() => {
+    if (isOpen && viewMode === 'chat') {
+      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [messages, isOpen, viewMode]);
+
+  // Cleanup active speech, live socket & pending abort controllers on unmount
   useEffect(() => {
     return () => {
       sttRef.current?.abort();
+      liveClientRef.current?.stop();
       actionAbortRef.current?.abort();
       stopArabicSpeech();
     };
@@ -163,34 +311,49 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
     setIsRefreshingContext(false);
   }, [contextInput, contextLoader]);
 
-  const handleResetSession = useCallback(() => {
+  const handleConfirmClearHistory = useCallback(() => {
     sttRef.current?.abort();
+    liveClientRef.current?.stop();
+    activeLiveAstMsgIdRef.current = null;
+    stopArabicSpeech();
+    setLiveState('idle');
     setIsRecording(false);
+    setSpeakingMessageId(null);
     setInterimText('');
+    setLiveAssistantPreview('');
     setDraftText('');
     setVoiceNotice(null);
     setContextNotice(null);
-    stopArabicSpeech();
-    setSpeakingMessageId(null);
+    setInputAudioLevel(0);
+    setOutputAudioLevel(0);
+    setConfirmClearOpen(false);
     setSlots({});
+    clearUserAssistantSession(liveContext.ownerUid, liveContext.role);
     setMessages([createWelcomeMessage(liveContext)]);
   }, [liveContext]);
 
-  const handleToggleRecording = useCallback(() => {
-    setVoiceNotice(null);
-    if (isRecording) {
-      sttRef.current?.stop();
-      setIsRecording(false);
-      return;
-    }
+  const stopAllVoiceActivity = useCallback(() => {
+    sttRef.current?.abort();
+    liveClientRef.current?.stop();
+    activeLiveAstMsgIdRef.current = null;
+    stopArabicSpeech();
+    setLiveState('idle');
+    setIsRecording(false);
+    setSpeakingMessageId(null);
+    setInterimText('');
+    setLiveAssistantPreview('');
+    setInputAudioLevel(0);
+    setOutputAudioLevel(0);
+  }, []);
 
+  const startFallbackStt = useCallback(() => {
     if (!sttAvailable) {
-      setVoiceNotice('المتصفح الحالي لا يدعم الإدخال الصوتي — يمكنك الكتابة مباشرة.');
+      setVoiceNotice('المتصفح الحالي لا يدعم الإملاء الصوتي — يمكنك الكتابة مباشرة بسهولة.');
       return;
     }
-
     stopArabicSpeech();
     setSpeakingMessageId(null);
+    setVoiceNotice(null);
 
     const controller = createSpeechRecognitionSession({
       primaryLang: 'ar-YE',
@@ -208,7 +371,7 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
       },
       onStatusChange: (status) => {
         if (status === 'retrying') {
-          setVoiceNotice('جاري إعادة المحاولة الصوتية مرة واحدة بسبب هدوء أو ضعف مؤقت في الشبكة...');
+          setVoiceNotice('جارٍ إعادة المحاولة الصوتية مرة واحدة لتحسين الالتقاط...');
         } else if (status === 'fallback_lang') {
           setVoiceNotice('تم التحويل تلقائياً إلى العربية (ar-SA) لتحسين التوافق.');
         } else {
@@ -229,7 +392,264 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
     sttRef.current = controller;
     const started = controller.start();
     setIsRecording(started);
-  }, [isRecording, sttAvailable]);
+  }, [sttAvailable]);
+
+  const handleToggleFallbackRecording = useCallback(() => {
+    setVoiceNotice(null);
+    if (isRecording) {
+      sttRef.current?.stop();
+      setIsRecording(false);
+      return;
+    }
+    startFallbackStt();
+  }, [isRecording, startFallbackStt]);
+
+  const handleStartOrToggleLiveSession = useCallback(async () => {
+    setVoiceNotice(null);
+
+    if (liveClientRef.current?.isActive()) {
+      liveClientRef.current.stop();
+      activeLiveAstMsgIdRef.current = null;
+      setLiveState('idle');
+      setInputAudioLevel(0);
+      setOutputAudioLevel(0);
+      setLiveAssistantPreview('');
+      return;
+    }
+
+    if (!effectiveOnline) {
+      setVoiceNotice('لا يوجد اتصال بالإنترنت — تم التحويل تلقائياً إلى الوضع النصي المحلي.');
+      setViewMode('chat');
+      return;
+    }
+
+    if (!getIdTokenRef.current || !liveClientSupported || liveServerAvailable === false) {
+      setVoiceNotice(
+        !getIdTokenRef.current
+          ? 'الجلسة الصوتية المباشرة تتطلب تسجيل الدخول — يمكنك الكتابة أو استخدام الإملاء الصوتي.'
+          : 'الجلسة الصوتية المباشرة غير متاحة على هذه الاستضافة حالياً — تم تفعيل الوضع البديل تلقائياً.'
+      );
+      startFallbackStt();
+      return;
+    }
+
+    sttRef.current?.abort();
+    setIsRecording(false);
+    stopArabicSpeech();
+    setSpeakingMessageId(null);
+    setLiveAssistantPreview('');
+
+    const client = createAssistantLiveClient({
+      getIdToken: () => getIdTokenRef.current?.() ?? Promise.resolve(null),
+      getContextHints: () => ({
+        activeSection: runtimeRef.current?.activeSection,
+        userAreaName: runtimeRef.current?.myDriverRecord?.areaName || undefined,
+        hasLocation: Boolean(runtimeRef.current?.currentUser?.uid),
+      }),
+      onStateChange: (nextState) => {
+        setLiveState(nextState);
+      },
+      onAudioLevel: (lvl) => {
+        setInputAudioLevel(lvl);
+      },
+      onOutputAudioLevel: (lvl) => {
+        setOutputAudioLevel(lvl);
+      },
+      onReady: () => {
+        setLiveServerAvailable(true);
+        setVoiceNotice(null);
+      },
+      onInputTranscript: (chunk) => {
+        setInterimText((prev) => `${prev}${prev ? ' ' : ''}${chunk}`.trim());
+      },
+      onOutputTranscript: (chunk) => {
+        if (!chunk.trim()) return;
+        setLiveAssistantPreview((prev) => `${prev}${prev ? ' ' : ''}${chunk}`.trim());
+        setMessages((prev) => {
+          const targetId = activeLiveAstMsgIdRef.current;
+          if (targetId && prev.some((m) => m.id === targetId)) {
+            return prev.map((m) =>
+              m.id === targetId
+                ? { ...m, text: `${m.text}${m.text ? ' ' : ''}${chunk}`.trim() }
+                : m
+            );
+          }
+          const newId = makeMessageId('ast_live');
+          activeLiveAstMsgIdRef.current = newId;
+          return [
+            ...prev,
+            {
+              id: newId,
+              sender: 'assistant',
+              channel: 'voice',
+              title: 'مساعد «على وين» المباشر',
+              text: chunk.trim(),
+              createdAt: new Date().toISOString(),
+            },
+          ];
+        });
+      },
+      onToolCall: (calls: AssistantToolCall[]) => {
+        const currentRuntime = runtimeRef.current;
+        if (!currentRuntime) return;
+        setIsFetchingCards(true);
+        void (async () => {
+          try {
+            const collectedCards: AssistantCard[] = [];
+            const collectedNotes: string[] = [];
+            const collectedConfirmations: PendingConfirmationAction[] = [];
+
+            const responses = await Promise.all(
+              calls.map(async (call) => {
+                if (isProposalToolName(call.name)) {
+                  const prop = await buildPendingConfirmationFromTool(
+                    call.name,
+                    call.args,
+                    currentRuntime
+                  );
+                  if (prop.pendingConfirmation) {
+                    collectedConfirmations.push(prop.pendingConfirmation);
+                  }
+                  if (prop.groundedSourceNote) collectedNotes.push(prop.groundedSourceNote);
+                  return {
+                    id: call.id,
+                    name: call.name,
+                    response: prop.summaryForModel,
+                  };
+                }
+
+                const res = await executeAssistantReadTool(call.name, call.args, currentRuntime);
+                if (res.cards.length > 0) collectedCards.push(...res.cards);
+                if (res.groundedSourceNote) collectedNotes.push(res.groundedSourceNote);
+                return {
+                  id: call.id,
+                  name: call.name,
+                  response: res.summaryForModel,
+                };
+              })
+            );
+
+            if (collectedConfirmations.length > 0) {
+              setMessages((prev) => [
+                ...prev,
+                ...collectedConfirmations.map((action) => ({
+                  id: makeMessageId('ast_cfm'),
+                  sender: 'assistant' as const,
+                  channel: 'voice' as const,
+                  title: action.title,
+                  text: 'يرجى مراجعة التفاصيل أدناه والضغط على «تأكيد التنفيذ» لإتمام العملية، أو «إلغاء» للتراجع.',
+                  pendingConfirmation: action,
+                  confirmationStatus: 'pending' as const,
+                  groundedSourceNote: 'لن يُنفّذ أي تغيير في قاعدة البيانات إلا بعد تأكيدك الصريح.',
+                  createdAt: new Date().toISOString(),
+                })),
+              ]);
+              activeLiveAstMsgIdRef.current = null;
+              setViewMode('chat');
+            }
+
+            if (collectedCards.length > 0) {
+              setMessages((prev) => {
+                const targetId = activeLiveAstMsgIdRef.current;
+                if (targetId && prev.some((m) => m.id === targetId)) {
+                  return prev.map((m) =>
+                    m.id === targetId
+                      ? {
+                          ...m,
+                          cards: [...(m.cards || []), ...collectedCards].slice(0, 8),
+                          groundedSourceNote: collectedNotes[0] || m.groundedSourceNote,
+                        }
+                      : m
+                  );
+                }
+                const newId = makeMessageId('ast_live');
+                activeLiveAstMsgIdRef.current = newId;
+                return [
+                  ...prev,
+                  {
+                    id: newId,
+                    sender: 'assistant',
+                    channel: 'voice',
+                    title: 'نتائج مباشرة من «على وين»',
+                    text: '',
+                    cards: collectedCards.slice(0, 8),
+                    groundedSourceNote: collectedNotes[0],
+                    createdAt: new Date().toISOString(),
+                  },
+                ];
+              });
+            }
+
+            liveClientRef.current?.sendToolResponse(responses);
+          } finally {
+            setIsFetchingCards(false);
+          }
+        })();
+      },
+      onInterrupted: () => {
+        activeLiveAstMsgIdRef.current = null;
+        setOutputAudioLevel(0);
+        setLiveAssistantPreview('');
+      },
+      onTurnComplete: () => {
+        setInterimText('');
+        activeLiveAstMsgIdRef.current = null;
+        setOutputAudioLevel(0);
+      },
+      onError: (msg, code) => {
+        setVoiceNotice(msg);
+        if (code === 'ws_open_failed' || code === 'socket_error' || code === 'offline') {
+          setLiveServerAvailable(false);
+        }
+      },
+      onClosed: (_reason, msg) => {
+        setInterimText('');
+        setInputAudioLevel(0);
+        setOutputAudioLevel(0);
+        activeLiveAstMsgIdRef.current = null;
+        if (msg) setVoiceNotice(msg);
+      },
+    });
+
+    liveClientRef.current = client;
+    await client.start({ enableMic: true });
+  }, [effectiveOnline, liveClientSupported, liveServerAvailable, startFallbackStt]);
+
+  const handleInterruptLive = useCallback(() => {
+    liveClientRef.current?.interrupt();
+    setOutputAudioLevel(0);
+    setLiveAssistantPreview('');
+    activeLiveAstMsgIdRef.current = null;
+  }, []);
+
+  const handlePrimaryOrbPress = useCallback(() => {
+    if (liveState === 'speaking') {
+      handleInterruptLive();
+      return;
+    }
+    if (isRecording) {
+      sttRef.current?.stop();
+      setIsRecording(false);
+      return;
+    }
+    if (liveState === 'connecting' || liveState === 'listening') {
+      stopAllVoiceActivity();
+      return;
+    }
+    if (isFallbackMode) {
+      handleToggleFallbackRecording();
+      return;
+    }
+    void handleStartOrToggleLiveSession();
+  }, [
+    handleInterruptLive,
+    handleStartOrToggleLiveSession,
+    handleToggleFallbackRecording,
+    isFallbackMode,
+    isRecording,
+    liveState,
+    stopAllVoiceActivity,
+  ]);
 
   const handleSend = useCallback(() => {
     const combined = `${draftText} ${interimText}`.trim();
@@ -249,6 +669,192 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
       createdAt: new Date().toISOString(),
     };
 
+    if (liveClientRef.current?.isActive()) {
+      setMessages((prev) => [...prev, userMsg]);
+      liveClientRef.current.sendText(combined);
+      setDraftText('');
+      setInterimText('');
+      setLastInputChannel('text');
+      return;
+    }
+
+    const norm = normalizeAssistantInput(combined);
+    const runtime = runtimeRef.current;
+
+    const pickProposalTool = (): { name: string; args: Record<string, unknown> } | null => {
+      if (!runtime) return null;
+      if (/(علم|تعليم|اقرا|قراءه).*(اشعار|اشعارات|التنبيهات)/.test(norm)) {
+        return { name: 'propose_mark_notifications_read', args: { all: true } };
+      }
+      if (runtime.currentUser?.role === 'driver') {
+        if (/(خليني|اجعلني|حول حالتي|حالتي)\s*(متاح|شغال)/.test(norm)) {
+          return { name: 'propose_driver_availability', args: { availabilityStatus: 'available' } };
+        }
+        if (/(خليني|اجعلني|حول حالتي|حالتي)\s*(مشغول)/.test(norm)) {
+          return { name: 'propose_driver_availability', args: { availabilityStatus: 'busy' } };
+        }
+        if (/(خليني|اجعلني|حول حالتي|حالتي)\s*(غير متصل|مغلق|غير متاح)/.test(norm)) {
+          return { name: 'propose_driver_availability', args: { availabilityStatus: 'offline' } };
+        }
+        const priceMatch = norm.match(/(?:غير|عدل|حدث|سعري|السعر).*?(\d{2,6})/);
+        if (priceMatch && /(سعر|سعري|التسعيره)/.test(norm)) {
+          return { name: 'propose_driver_default_price', args: { priceYer: Number(priceMatch[1]) } };
+        }
+        if (/(اقبل|قبول)\s*(الطلب|طلب)/.test(norm)) {
+          return { name: 'propose_driver_accept_request', args: {} };
+        }
+        if (/(ارفض|رفض)\s*(الطلب|طلب)/.test(norm)) {
+          return { name: 'propose_driver_reject_request', args: {} };
+        }
+      }
+      if (runtime.currentUser?.role === 'passenger') {
+        if (/(الغاء|الغي|كنسل).*(مقعد|حجز مشترك|المشترك)/.test(norm)) {
+          return { name: 'propose_cancel_shared_booking', args: {} };
+        }
+        if (/(الغاء|الغي|كنسل).*(الطلب|طلبي|طلب الرحله)/.test(norm)) {
+          return { name: 'propose_cancel_trip_request', args: {} };
+        }
+      }
+      return null;
+    };
+
+    const proposalMatch = pickProposalTool();
+    if (proposalMatch && runtime) {
+      setMessages((prev) => [...prev, userMsg]);
+      setDraftText('');
+      setInterimText('');
+      setLastInputChannel('text');
+      setIsFetchingCards(true);
+
+      void buildPendingConfirmationFromTool(proposalMatch.name, proposalMatch.args, runtime)
+        .then((prop) => {
+          if (prop.pendingConfirmation) {
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: makeMessageId('ast_cfm'),
+                sender: 'assistant',
+                channel,
+                title: prop.pendingConfirmation!.title,
+                text: 'يرجى مراجعة التفاصيل أدناه والضغط على «تأكيد التنفيذ» لإتمام العملية، أو «إلغاء» للتراجع.',
+                pendingConfirmation: prop.pendingConfirmation,
+                confirmationStatus: 'pending',
+                groundedSourceNote: prop.groundedSourceNote,
+                createdAt: new Date().toISOString(),
+              },
+            ]);
+          } else {
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: makeMessageId('ast_info'),
+                sender: 'assistant',
+                channel,
+                title: 'لا يمكن تجهيز بطاقة التأكيد',
+                text: String(prop.summaryForModel.error || 'تعذر تجهيز الإجراء حالياً.'),
+                groundedSourceNote: prop.groundedSourceNote,
+                createdAt: new Date().toISOString(),
+              },
+            ]);
+          }
+        })
+        .catch(() => {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: makeMessageId('ast_err'),
+              sender: 'assistant',
+              channel,
+              title: 'تعذر تجهيز الإجراء',
+              text: 'حدث خطأ أثناء التحقق من البيانات. يرجى المحاولة مجدداً.',
+              createdAt: new Date().toISOString(),
+            },
+          ]);
+        })
+        .finally(() => {
+          setIsFetchingCards(false);
+        });
+      return;
+    }
+
+    const pickReadTool = (): { name: string; args: Record<string, unknown> } | null => {
+      if (!runtime) return null;
+      if (/(شكاوي|شكوى|شكوتي|بلاغ)/.test(norm)) {
+        return { name: 'get_my_complaints', args: {} };
+      }
+      if (/(اشعار|اشعارات|تنبيه|رسائل|محادثه|محادثات|دردشه)/.test(norm)) {
+        return { name: 'get_my_notifications_and_chats', args: {} };
+      }
+      if (/(مجدول|مواعيد|موعد|جدول)/.test(norm)) {
+        return { name: 'get_my_schedules', args: {} };
+      }
+      if (/(خطوط|خط سير|مسار|مشترك|مقعد|مقاعد|مناطق)/.test(norm)) {
+        return { name: 'get_areas_and_routes', args: {} };
+      }
+      if (/(احصائيات|ملخص النظام|تقرير اداري)/.test(norm)) {
+        return { name: 'get_platform_summary', args: {} };
+      }
+      if (/(رحلاتي|رحلتي|حاله الطلب|طلباتي|طلبي)/.test(norm)) {
+        return { name: 'get_my_trips_and_requests', args: {} };
+      }
+      if (/(سائق|سائقين|كابتن|متاحين|اقرب)/.test(norm)) {
+        return { name: 'get_available_drivers', args: { onlyAvailable: true } };
+      }
+      return null;
+    };
+
+    const readToolMatch = pickReadTool();
+    if (readToolMatch && runtime && effectiveOnline) {
+      setMessages((prev) => [...prev, userMsg]);
+      setDraftText('');
+      setInterimText('');
+      setLastInputChannel('text');
+      setIsFetchingCards(true);
+
+      void executeAssistantReadTool(readToolMatch.name, readToolMatch.args, runtime)
+        .then((res) => {
+          const cardsText =
+            !res.ok
+              ? String((res.summaryForModel.error as string) || 'تعذر جلب البيانات المطلوبة حالياً.')
+              : res.cards.length > 0
+              ? `تم جلب ${res.cards.length} سجل حقيقي وفق صلاحيات حسابك:`
+              : readToolMatch.name === 'get_platform_summary'
+              ? `ملخص التشغيل الحي: ${String(res.summaryForModel.approvedDrivers ?? 0)} سائق معتمد (${String(res.summaryForModel.availableDrivers ?? 0)} متاح)، ${String(res.summaryForModel.activeTrips ?? 0)} رحلة نشطة، ${String(res.summaryForModel.openRequests ?? 0)} طلب مفتوح.`
+              : 'لا توجد سجلات مطابقة متاحة حالياً ضمن نطاق حسابك.';
+
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: makeMessageId('ast_tool'),
+              sender: 'assistant',
+              channel,
+              title: 'بيانات مباشرة من «على وين»',
+              text: cardsText,
+              cards: res.cards,
+              groundedSourceNote: res.groundedSourceNote,
+              createdAt: new Date().toISOString(),
+            },
+          ]);
+        })
+        .catch(() => {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: makeMessageId('ast_err'),
+              sender: 'assistant',
+              channel,
+              title: 'تعذر تحديث البيانات',
+              text: 'تعذر الوصول إلى بيانات Firebase حالياً. تحقق من الاتصال وحاول مجدداً.',
+              createdAt: new Date().toISOString(),
+            },
+          ]);
+        })
+        .finally(() => {
+          setIsFetchingCards(false);
+        });
+      return;
+    }
+
     const output = processAssistantTurn({
       text: combined,
       channel,
@@ -263,6 +869,7 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
       title: output.title,
       text: output.replyText,
       bullets: output.bullets,
+      cards: output.cards,
       clarifyingQuestion: output.clarifyingQuestion,
       groundedSourceNote: output.groundedSourceNote,
       pendingConfirmation: output.pendingConfirmation,
@@ -275,7 +882,7 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
     setDraftText('');
     setInterimText('');
     setLastInputChannel('text');
-  }, [draftText, interimText, isRecording, lastInputChannel, liveContext, slots]);
+  }, [draftText, effectiveOnline, interimText, isRecording, lastInputChannel, liveContext, slots]);
 
   const handleToggleSpeak = useCallback(
     (msg: AssistantMessage) => {
@@ -325,7 +932,14 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
 
   const handleConfirmAction = useCallback(
     async (messageId: string, action: PendingConfirmationAction) => {
-      if (!onExecuteConfirmedAction) {
+      const executor = onExecuteConfirmedAction
+        ? onExecuteConfirmedAction
+        : runtimeRef.current
+        ? (act: PendingConfirmationAction, sig: AbortSignal) =>
+            executeConfirmedAssistantAction(act, runtimeRef.current!, sig)
+        : null;
+
+      if (!executor) {
         setMessages((prev) =>
           prev.map((m) =>
             m.id === messageId ? { ...m, confirmationStatus: 'failed' } : m
@@ -338,7 +952,7 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
             sender: 'assistant',
             channel: 'text',
             title: 'التنفيذ المباشر غير مربوط',
-            text: 'تم تسجيل تأكيدك، لكن موصل تنفيذ الإجراءات غير مرتبط بهذه النسخة المعزولة من المساعد.',
+            text: 'تعذر الوصول إلى جلسة المستخدم الحالية لتنفيذ الإجراء.',
             createdAt: new Date().toISOString(),
           },
         ]);
@@ -355,7 +969,7 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
       }, ACTION_TIMEOUT_MS);
 
       try {
-        const res = await onExecuteConfirmedAction(action, controller.signal);
+        const res = await executor(action, controller.signal);
         setMessages((prev) =>
           prev.map((m) =>
             m.id === messageId
@@ -371,9 +985,19 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
             channel: 'text',
             title: res.ok ? 'تم تنفيذ الطلب' : 'تعذر تنفيذ الطلب',
             text: res.message,
+            groundedSourceNote: res.ok
+              ? 'تم التحقق من نجاح الاستجابة الفعلية من الخادم.'
+              : 'لم يتم تأكيد التنفيذ بسبب خطأ من الخادم.',
             createdAt: new Date().toISOString(),
           },
         ]);
+        if (liveClientRef.current?.isActive()) {
+          liveClientRef.current.sendText(
+            res.ok
+              ? `نتيجة تنفيذ البطاقة المؤكدة (${action.title}): نجح التنفيذ — ${res.message}`
+              : `نتيجة تنفيذ البطاقة المؤكدة (${action.title}): فشل التنفيذ — ${res.message}`
+          );
+        }
       } catch {
         setMessages((prev) =>
           prev.map((m) =>
@@ -415,30 +1039,78 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
         createdAt: new Date().toISOString(),
       },
     ]);
+    if (liveClientRef.current?.isActive()) {
+      liveClientRef.current.sendText('قام المستخدم بإلغاء بطاقة التأكيد ولم يُجرَ أي تغيير.');
+    }
   }, []);
 
+  const visualVoiceState: AssistantVisualVoiceState = useMemo(() => {
+    if (!effectiveOnline) return 'offline';
+    if (isFetchingCards || Boolean(busyActionId)) return 'processing';
+    if (liveState === 'connecting') return 'connecting';
+    if (liveState === 'speaking') return 'speaking';
+    if (liveState === 'listening') return 'listening';
+    if (isRecording) return 'fallback_recording';
+    if (liveState === 'error') return 'error';
+    return 'idle';
+  }, [busyActionId, effectiveOnline, isFetchingCards, isRecording, liveState]);
+
+  const effectiveAudioLevel =
+    visualVoiceState === 'speaking' ? outputAudioLevel : inputAudioLevel;
+
+  const isLiveActive =
+    liveState === 'connecting' ||
+    liveState === 'listening' ||
+    liveState === 'speaking';
+
+  const handleSecondaryVoiceButton = useCallback(() => {
+    if (isLiveActive) {
+      stopAllVoiceActivity();
+      return;
+    }
+    if (isRecording) {
+      sttRef.current?.stop();
+      setIsRecording(false);
+      return;
+    }
+    if (isFallbackMode) {
+      handleToggleFallbackRecording();
+      return;
+    }
+    setViewMode('live');
+    void handleStartOrToggleLiveSession();
+  }, [
+    handleStartOrToggleLiveSession,
+    handleToggleFallbackRecording,
+    isFallbackMode,
+    isLiveActive,
+    isRecording,
+    stopAllVoiceActivity,
+  ]);
+
   if (!isOpen) {
-    const isVoiceActive = isRecording || Boolean(speakingMessageId);
+    // Elegant circular smart assistant button centered above mobile bottom nav, anchored on desktop.
+    // Pulse/wave rings appear STRICTLY when a live streaming session is active.
     return (
       <button
         type="button"
         onClick={() => setIsOpen(true)}
         dir="rtl"
-        aria-label="مساعد على وين"
-        title="مساعد على وين"
-        className={`fixed bottom-[calc(5.25rem+env(safe-area-inset-bottom))] left-4 z-50 flex h-12 w-12 items-center justify-center rounded-full bg-teal-800 text-white shadow-lg shadow-teal-950/25 transition hover:bg-teal-700 hover:shadow-xl focus:outline-none focus:ring-2 focus:ring-teal-500 active:scale-95 sm:h-14 sm:w-14 ${
-          isVoiceActive
+        aria-label="فتح مساعد على وين الذكي"
+        title="مساعد «على وين» الذكي"
+        className={`fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom))] left-1/2 z-50 flex h-13 w-13 -translate-x-1/2 items-center justify-center rounded-full bg-teal-800 text-white shadow-lg shadow-teal-950/25 transition hover:bg-teal-700 hover:shadow-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 active:scale-95 sm:bottom-5 sm:left-5 sm:h-14 sm:w-14 sm:translate-x-0 ${
+          isLiveActive
             ? 'ring-2 ring-teal-300 ring-offset-2 ring-offset-white dark:ring-offset-slate-900'
-            : 'ring-1 ring-white/15'
+            : 'ring-1 ring-white/20'
         }`}
       >
-        {isVoiceActive && (
+        {isLiveActive && (
           <span
             aria-hidden="true"
-            className="pointer-events-none absolute -inset-1 animate-ping rounded-full border-2 border-teal-400/75"
+            className="pointer-events-none absolute -inset-1.5 animate-ping rounded-full border border-teal-400/70"
           />
         )}
-        <Bot className="h-6 w-6 sm:h-7 sm:w-7" />
+        <AlaWaynAssistantEmblem className="h-6 w-6 sm:h-7 sm:w-7" />
       </button>
     );
   }
@@ -447,81 +1119,172 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
     <section
       dir="rtl"
       aria-label="مساعد على وين الذكي"
-      className="fixed bottom-4 left-4 z-50 flex h-[min(600px,82vh)] w-[min(400px,calc(100vw-2rem))] flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+      className="fixed inset-x-2 bottom-2 z-50 flex h-[min(90dvh,720px)] flex-col overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-2xl dark:border-slate-700/90 dark:bg-slate-900 sm:inset-x-auto sm:bottom-5 sm:left-5 sm:h-[min(680px,84vh)] sm:w-[min(440px,calc(100vw-2.5rem))] sm:rounded-2xl"
     >
-      {/* Header */}
+      {/* Header with compact secondary voice control & privacy tools */}
       <header className="flex items-center justify-between gap-2 bg-teal-800 px-4 py-3 text-white">
         <div className="flex min-w-0 items-center gap-2.5">
-          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white/15">
-            <Bot className="h-5 w-5" />
+          <div className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white/15">
+            {isLiveActive && (
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 animate-pulse rounded-xl ring-2 ring-teal-200/75"
+              />
+            )}
+            <AlaWaynAssistantEmblem className="h-5 w-5" />
           </div>
           <div className="min-w-0">
-            <h2 className="truncate text-sm font-bold">مساعد «على وين»</h2>
-            <p className="flex items-center gap-1 text-[11px] text-teal-100">
-              <ShieldCheck className="h-3.5 w-3.5" />
-              <span>{contextScopeLabelArabic(liveContext)}</span>
-              {!liveContext.isOnline && (
-                <span className="mr-1 inline-flex items-center gap-0.5 text-amber-200">
-                  <WifiOff className="h-3 w-3" />
-                  <span>غير متصل</span>
-                </span>
+            <h2 className="font-display truncate text-sm font-bold">مساعد «على وين»</h2>
+            <p className="flex items-center gap-1.5 text-[11px] text-teal-100">
+              <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate">{contextScopeLabelArabic(liveContext)}</span>
+              {!effectiveOnline && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="inline-flex shrink-0 items-center gap-0.5 text-amber-200">
+                    <WifiOff className="h-3 w-3" />
+                    <span>غير متصل</span>
+                  </span>
+                </>
+              )}
+              {effectiveOnline && isFallbackMode && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="shrink-0 text-teal-200">وضع بديل</span>
+                </>
               )}
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-1">
+        <div className="flex shrink-0 items-center gap-0.5">
+          {/* Secondary voice session trigger inside toolbar */}
+          <button
+            type="button"
+            onClick={handleSecondaryVoiceButton}
+            title={
+              isLiveActive || isRecording
+                ? 'إيقاف الجلسة الصوتية'
+                : isFallbackMode
+                ? 'إملاء صوتي بديل'
+                : 'تشغيل الجلسة الصوتية المباشرة'
+            }
+            aria-label={isLiveActive || isRecording ? 'إيقاف الجلسة الصوتية' : 'خيار صوتي'}
+            className={`flex min-h-[40px] min-w-[40px] items-center justify-center rounded-xl transition ${
+              isLiveActive || isRecording
+                ? 'bg-emerald-500 text-white hover:bg-emerald-600'
+                : 'hover:bg-white/15'
+            }`}
+          >
+            {isLiveActive || isRecording ? (
+              <Square className="h-3.5 w-3.5 fill-current" />
+            ) : (
+              <Mic className="h-4 w-4" />
+            )}
+          </button>
+
           {ttsAvailable && (
             <button
               type="button"
               onClick={handleToggleMute}
               title={isMuted ? 'تشغيل الصوت' : 'كتم الصوت'}
               aria-label={isMuted ? 'تشغيل الصوت' : 'كتم الصوت'}
-              className="flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg hover:bg-white/15"
+              className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-xl transition hover:bg-white/15"
             >
               {isMuted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
             </button>
           )}
           <button
             type="button"
-            onClick={handleRefreshContext}
+            onClick={() => void handleRefreshContext()}
             disabled={isRefreshingContext}
             title="تحديث البيانات"
             aria-label="تحديث البيانات"
-            className="flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg hover:bg-white/15 disabled:opacity-50"
+            className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-xl transition hover:bg-white/15 disabled:opacity-50"
           >
             <RefreshCw className={`h-4 w-4 ${isRefreshingContext ? 'animate-spin' : ''}`} />
           </button>
           <button
             type="button"
-            onClick={handleResetSession}
-            title="محادثة جديدة"
-            aria-label="محادثة جديدة"
-            className="flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg hover:bg-white/15"
+            onClick={() => setConfirmClearOpen((prev) => !prev)}
+            title="مسح سجل المحادثة"
+            aria-label="مسح سجل المحادثة"
+            className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-xl transition hover:bg-white/15"
           >
-            <RotateCcw className="h-4 w-4" />
+            <Trash2 className="h-4 w-4" />
           </button>
           <button
             type="button"
             onClick={() => {
-              sttRef.current?.abort();
-              stopArabicSpeech();
-              setSpeakingMessageId(null);
-              setIsRecording(false);
+              stopAllVoiceActivity();
+              setConfirmClearOpen(false);
               setIsOpen(false);
             }}
             title="إغلاق"
             aria-label="إغلاق المساعد"
-            className="flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg hover:bg-white/15"
+            className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-xl transition hover:bg-white/15"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
       </header>
 
+      {/* Inline clear/delete chat confirmation (no window.confirm) */}
+      {confirmClearOpen && (
+        <div className="flex items-center justify-between gap-2 border-b border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-900 dark:border-rose-800/80 dark:bg-rose-950/40 dark:text-rose-200">
+          <span className="font-medium">هل تريد مسح سجل هذه الجلسة بالكامل؟</span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={handleConfirmClearHistory}
+              className="min-h-[32px] rounded-lg bg-rose-600 px-3 text-xs font-semibold text-white hover:bg-rose-700 whitespace-nowrap"
+            >
+              مسح
+            </button>
+            <button
+              type="button"
+              onClick={() => setConfirmClearOpen(false)}
+              className="min-h-[32px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200 whitespace-nowrap"
+            >
+              إلغاء
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Segmented switcher: Text Chat (primary) <-> Live Session View in the same session */}
+      <div className="border-b border-slate-200/80 bg-slate-50 px-3 py-2 dark:border-slate-800 dark:bg-slate-900/90">
+        <div className="grid grid-cols-2 gap-1 rounded-xl bg-slate-200/70 p-1 dark:bg-slate-800">
+          <button
+            type="button"
+            onClick={() => setViewMode('chat')}
+            className={`inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg text-xs font-semibold transition whitespace-nowrap ${
+              viewMode === 'chat'
+                ? 'bg-white text-teal-900 shadow-sm dark:bg-slate-900 dark:text-teal-200'
+                : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white'
+            }`}
+          >
+            <MessageSquareText className="h-3.5 w-3.5 shrink-0" />
+            <span>المحادثة الكتابية</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setViewMode('live')}
+            className={`inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg text-xs font-semibold transition whitespace-nowrap ${
+              viewMode === 'live'
+                ? 'bg-white text-teal-900 shadow-sm dark:bg-slate-900 dark:text-teal-200'
+                : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white'
+            }`}
+          >
+            <AlaWaynAssistantEmblem className="h-3.5 w-3.5 shrink-0" />
+            <span>الجلسة المباشرة</span>
+          </button>
+        </div>
+      </div>
+
       {/* Non-blocking notices */}
-      {(contextNotice || voiceNotice) && (
-        <div className="space-y-1 border-b border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+      {viewMode === 'chat' && (contextNotice || voiceNotice) && (
+        <div className="space-y-1 border-b border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-800/80 dark:bg-amber-950/40 dark:text-amber-200">
           {contextNotice && (
             <p className="flex items-start gap-1.5">
               <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
@@ -537,148 +1300,196 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
         </div>
       )}
 
-      {/* Messages */}
-      <div className="flex-1 space-y-3 overflow-y-auto bg-slate-50 px-3 py-3 dark:bg-slate-950">
-        {messages.map((msg) => {
-          const isUser = msg.sender === 'user';
-          const isSpeaking = speakingMessageId === msg.id;
-
-          return (
-            <div
-              key={msg.id}
-              className={`flex flex-col ${isUser ? 'items-start' : 'items-end'}`}
-            >
-              <div
-                className={`max-w-[90%] rounded-2xl px-3.5 py-2.5 text-sm leading-relaxed shadow-sm ${
-                  isUser
-                    ? 'rounded-tr-sm bg-teal-800 text-white'
-                    : 'rounded-tl-sm border border-slate-200 bg-white text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100'
-                }`}
-              >
-                {msg.title && !isUser && (
-                  <p className="mb-1 text-xs font-bold text-teal-800 dark:text-teal-300">
-                    {msg.title}
-                  </p>
+      {/* Main Content Area */}
+      {viewMode === 'live' ? (
+        <div className="flex flex-1 flex-col overflow-hidden bg-gradient-to-b from-slate-50 to-white dark:from-slate-950 dark:to-slate-900">
+          <LiveVoiceStage
+            state={visualVoiceState}
+            audioLevel={effectiveAudioLevel}
+            isLiveAvailable={liveServerAvailable}
+            isFallbackMode={isFallbackMode}
+            isOnline={effectiveOnline}
+            isAuthenticated={liveContext.isAuthenticated}
+            userTranscript={interimText}
+            assistantTranscript={liveAssistantPreview}
+            voiceNotice={voiceNotice}
+            onPrimaryAssistantPress={handlePrimaryOrbPress}
+            onStopSession={stopAllVoiceActivity}
+            onInterrupt={handleInterruptLive}
+            onSwitchToChat={() => setViewMode('chat')}
+          />
+        </div>
+      ) : (
+        <div className="flex-1 space-y-3 overflow-y-auto bg-slate-50 px-3 py-3 dark:bg-slate-950">
+          {/* Active live session synchronized bar when viewing messages */}
+          {isLiveActive && (
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-teal-200 bg-teal-50/80 px-3 py-2 text-xs text-teal-900 dark:border-teal-800/80 dark:bg-teal-950/40 dark:text-teal-200">
+              <span className="font-semibold">
+                {liveState === 'speaking'
+                  ? 'المساعد يتحدث الآن في الجلسة المباشرة'
+                  : liveState === 'connecting'
+                  ? 'جارٍ الاتصال بالجلسة المباشرة...'
+                  : 'الجلسة الصوتية المباشرة نشطة'}
+              </span>
+              <div className="flex shrink-0 items-center gap-1">
+                {liveState === 'speaking' && (
+                  <button
+                    type="button"
+                    onClick={handleInterruptLive}
+                    className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-emerald-300 bg-white px-2 text-[11px] font-semibold text-emerald-800 dark:border-emerald-700 dark:bg-slate-900 dark:text-emerald-200"
+                  >
+                    <Hand className="h-3 w-3" />
+                    <span>مقاطعة</span>
+                  </button>
                 )}
-
-                <p className="whitespace-pre-wrap">{msg.text}</p>
-
-                {msg.bullets && msg.bullets.length > 0 && (
-                  <ul className="mt-2 list-disc space-y-1 pr-4 text-xs text-slate-700 dark:text-slate-200">
-                    {msg.bullets.map((b, i) => (
-                      <li key={i}>{b}</li>
-                    ))}
-                  </ul>
-                )}
-
-                {msg.clarifyingQuestion && (
-                  <p className="mt-2 rounded-lg bg-teal-50 px-2.5 py-1.5 text-xs font-medium text-teal-900 dark:bg-teal-900/30 dark:text-teal-200">
-                    {msg.clarifyingQuestion}
-                  </p>
-                )}
-
-                {/* Confirmation Gate Card */}
-                {msg.pendingConfirmation && (
-                  <div className="mt-2.5 rounded-xl border border-amber-300 bg-amber-50 p-2.5 text-xs text-slate-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-slate-100">
-                    <p className="font-bold">{msg.pendingConfirmation.title}</p>
-                    <p className="mt-1 text-slate-700 dark:text-slate-300">
-                      {msg.pendingConfirmation.summary}
-                    </p>
-                    {msg.confirmationStatus === 'pending' ? (
-                      <div className="mt-2.5 flex items-center gap-2">
-                        <button
-                          type="button"
-                          disabled={busyActionId === msg.pendingConfirmation.id}
-                          onClick={() =>
-                            handleConfirmAction(msg.id, msg.pendingConfirmation!)
-                          }
-                          className="flex min-h-[36px] flex-1 items-center justify-center gap-1 rounded-lg bg-teal-800 px-3 font-semibold text-white hover:bg-teal-700 disabled:opacity-60"
-                        >
-                          <Check className="h-3.5 w-3.5" />
-                          <span>
-                            {busyActionId === msg.pendingConfirmation.id
-                              ? 'جارٍ التنفيذ...'
-                              : 'تأكيد التنفيذ'}
-                          </span>
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busyActionId === msg.pendingConfirmation.id}
-                          onClick={() => handleCancelAction(msg.id)}
-                          className="flex min-h-[36px] items-center justify-center rounded-lg border border-slate-300 bg-white px-3 font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200"
-                        >
-                          إلغاء
-                        </button>
-                      </div>
-                    ) : (
-                      <p className="mt-2 font-semibold text-teal-800 dark:text-teal-300">
-                        {msg.confirmationStatus === 'confirmed'
-                          ? 'تم تأكيد وتنفيذ الإجراء.'
-                          : msg.confirmationStatus === 'cancelled'
-                          ? 'تم إلغاء الإجراء.'
-                          : 'لم يكتمل تنفيذ الإجراء.'}
-                      </p>
-                    )}
-                  </div>
-                )}
-
-                {msg.groundedSourceNote && !isUser && (
-                  <p className="mt-2 border-t border-slate-100 pt-1.5 text-[10px] text-slate-500 dark:border-slate-700 dark:text-slate-400">
-                    {msg.groundedSourceNote}
-                  </p>
-                )}
-
-                {/* Per-message manual TTS playback control (zero auto-play) */}
-                {!isUser && ttsAvailable && (
-                  <div className="mt-1.5 flex items-center justify-end">
-                    <button
-                      type="button"
-                      onClick={() => handleToggleSpeak(msg)}
-                      className="inline-flex min-h-[28px] items-center gap-1 rounded-md px-2 text-[11px] font-medium text-teal-800 hover:bg-teal-50 dark:text-teal-300 dark:hover:bg-teal-900/30"
-                    >
-                      {isSpeaking ? (
-                        <>
-                          <Square className="h-3 w-3 fill-current" />
-                          <span>إيقاف</span>
-                        </>
-                      ) : (
-                        <>
-                          <Volume2 className="h-3 w-3" />
-                          <span>استماع</span>
-                        </>
-                      )}
-                    </button>
-                  </div>
-                )}
+                <button
+                  type="button"
+                  onClick={stopAllVoiceActivity}
+                  className="inline-flex min-h-[30px] items-center gap-1 rounded-lg bg-rose-600 px-2 text-[11px] font-semibold text-white hover:bg-rose-700"
+                >
+                  <Square className="h-2.5 w-2.5 fill-current" />
+                  <span>إيقاف</span>
+                </button>
               </div>
             </div>
-          );
-        })}
-        <div ref={messagesEndRef} />
-      </div>
+          )}
 
-      {/* Input Area */}
-      <footer className="border-t border-slate-200 bg-white p-2.5 dark:border-slate-700 dark:bg-slate-900">
-        {interimText && (
-          <p className="mb-1.5 rounded-lg bg-teal-50 px-2.5 py-1 text-xs text-teal-800 dark:bg-teal-900/30 dark:text-teal-200">
+          {messages.map((msg) => {
+            const isUser = msg.sender === 'user';
+            const isSpeaking = speakingMessageId === msg.id;
+
+            return (
+              <div
+                key={msg.id}
+                className={`flex flex-col ${isUser ? 'items-start' : 'items-end'}`}
+              >
+                <div
+                  className={`max-w-[92%] rounded-2xl px-3.5 py-2.5 text-sm leading-relaxed ${
+                    isUser
+                      ? 'rounded-tr-sm bg-teal-800 text-white shadow-sm'
+                      : 'rounded-tl-sm border border-slate-200/90 bg-white text-slate-800 dark:border-slate-700/80 dark:bg-slate-800 dark:text-slate-100'
+                  }`}
+                >
+                  {msg.title && !isUser && (
+                    <p className="mb-1 text-xs font-bold text-teal-800 dark:text-teal-300">
+                      {msg.title}
+                    </p>
+                  )}
+
+                  {msg.text && <p className="whitespace-pre-wrap">{msg.text}</p>}
+
+                  {msg.bullets && msg.bullets.length > 0 && (
+                    <ul className="mt-2 list-disc space-y-1 pr-4 text-xs text-slate-700 dark:text-slate-200">
+                      {msg.bullets.map((b, i) => (
+                        <li key={i}>{b}</li>
+                      ))}
+                    </ul>
+                  )}
+
+                  {msg.cards && msg.cards.length > 0 && <AssistantCardsList cards={msg.cards} />}
+
+                  {msg.clarifyingQuestion && (
+                    <p className="mt-2 rounded-lg bg-teal-50 px-2.5 py-1.5 text-xs font-medium text-teal-900 dark:bg-teal-900/30 dark:text-teal-200">
+                      {msg.clarifyingQuestion}
+                    </p>
+                  )}
+
+                  {/* Confirmation Gate Card */}
+                  {msg.pendingConfirmation && (
+                    <div className="mt-2.5 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-slate-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-slate-100">
+                      <p className="font-bold">{msg.pendingConfirmation.title}</p>
+                      <p className="mt-1 leading-relaxed text-slate-700 dark:text-slate-300">
+                        {msg.pendingConfirmation.summary}
+                      </p>
+                      {msg.confirmationStatus === 'pending' ? (
+                        <div className="mt-3 flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={busyActionId === msg.pendingConfirmation.id}
+                            onClick={() =>
+                              void handleConfirmAction(msg.id, msg.pendingConfirmation!)
+                            }
+                            className="flex min-h-[42px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-teal-800 px-3 font-semibold text-white transition hover:bg-teal-700 disabled:opacity-60"
+                          >
+                            <Check className="h-4 w-4" />
+                            <span>
+                              {busyActionId === msg.pendingConfirmation.id
+                                ? 'جارٍ التنفيذ...'
+                                : 'تأكيد التنفيذ'}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyActionId === msg.pendingConfirmation.id}
+                            onClick={() => handleCancelAction(msg.id)}
+                            className="flex min-h-[42px] items-center justify-center rounded-xl border border-slate-300 bg-white px-3.5 font-semibold text-slate-700 transition hover:bg-slate-100 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                          >
+                            إلغاء
+                          </button>
+                        </div>
+                      ) : (
+                        <p className="mt-2 font-semibold text-teal-800 dark:text-teal-300">
+                          {msg.confirmationStatus === 'confirmed'
+                            ? 'تم تأكيد وتنفيذ الإجراء.'
+                            : msg.confirmationStatus === 'cancelled'
+                            ? 'تم إلغاء الإجراء.'
+                            : 'لم يكتمل تنفيذ الإجراء.'}
+                        </p>
+                      )}
+                    </div>
+                  )}
+
+                  {msg.groundedSourceNote && !isUser && (
+                    <p className="mt-2 border-t border-slate-100 pt-1.5 text-[10px] text-slate-500 dark:border-slate-700 dark:text-slate-400">
+                      {msg.groundedSourceNote}
+                    </p>
+                  )}
+
+                  {!isUser && ttsAvailable && (
+                    <div className="mt-1.5 flex items-center justify-end">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleSpeak(msg)}
+                        className="inline-flex min-h-[30px] items-center gap-1 rounded-lg px-2 text-[11px] font-medium text-teal-800 transition hover:bg-teal-50 dark:text-teal-300 dark:hover:bg-teal-900/30"
+                      >
+                        {isSpeaking ? (
+                          <>
+                            <Square className="h-3 w-3 fill-current" />
+                            <span>إيقاف</span>
+                          </>
+                        ) : (
+                          <>
+                            <Volume2 className="h-3 w-3" />
+                            <span>استماع</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+
+          {isFetchingCards && (
+            <div className="flex items-end">
+              <div className="rounded-2xl rounded-tl-sm border border-slate-200 bg-white px-3.5 py-2 text-xs text-slate-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                جارٍ جلب البيانات الحية من «على وين»...
+              </div>
+            </div>
+          )}
+          <div ref={messagesEndRef} />
+        </div>
+      )}
+
+      {/* Primary Text Input Area (prominent & clear) */}
+      <footer className="pb-safe border-t border-slate-200 bg-white p-2.5 dark:border-slate-700/80 dark:bg-slate-900">
+        {viewMode === 'chat' && interimText && (
+          <p className="mb-1.5 rounded-lg bg-teal-50 px-2.5 py-1.5 text-xs text-teal-900 dark:bg-teal-900/30 dark:text-teal-200">
             جارٍ الاستماع: {interimText}
           </p>
         )}
         <div className="flex items-end gap-2">
-          <button
-            type="button"
-            onClick={handleToggleRecording}
-            title={isRecording ? 'إيقاف التسجيل' : 'تحدث (إدخال صوتي)'}
-            aria-label={isRecording ? 'إيقاف التسجيل الصوتي' : 'بدء الإدخال الصوتي'}
-            className={`flex min-h-[42px] min-w-[42px] shrink-0 items-center justify-center rounded-xl transition ${
-              isRecording
-                ? 'bg-red-600 text-white hover:bg-red-700'
-                : 'bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700'
-            }`}
-          >
-            {isRecording ? <Square className="h-4 w-4 fill-current" /> : <Mic className="h-5 w-5" />}
-          </button>
-
           <textarea
             rows={1}
             value={draftText}
@@ -692,8 +1503,12 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
                 handleSend();
               }
             }}
-            placeholder="اكتب رسالتك أو اضغط الميكروفون وراجع النص قبل الإرسال..."
-            className="max-h-24 min-h-[42px] flex-1 resize-none rounded-xl border border-slate-300 bg-slate-50 px-3 py-2.5 text-sm text-slate-900 focus:border-teal-600 focus:bg-white focus:outline-none dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100"
+            placeholder={
+              isLiveActive
+                ? 'اكتب رسالتك داخل نفس الجلسة المباشرة...'
+                : 'اكتب سؤالك أو طلبك هنا...'
+            }
+            className="max-h-24 min-h-[44px] flex-1 resize-none rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-2.5 text-sm text-slate-900 focus:border-teal-600 focus:bg-white focus:outline-none dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100"
           />
 
           <button
@@ -701,7 +1516,7 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
             onClick={handleSend}
             disabled={!draftText.trim() && !interimText.trim()}
             aria-label="إرسال الرسالة"
-            className="flex min-h-[42px] min-w-[42px] shrink-0 items-center justify-center rounded-xl bg-teal-800 text-white transition hover:bg-teal-700 disabled:cursor-not-allowed disabled:opacity-50"
+            className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-xl bg-teal-800 text-white transition hover:bg-teal-700 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Send className="h-4 w-4" />
           </button>
