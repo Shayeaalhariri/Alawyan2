@@ -21,7 +21,6 @@ export interface SupportJoinLinkConfig {
  * عند خلو القائمة تماماً يُستخدم appSettings.supportPhone تلقائياً كخيار احتياطي آمن إن كان مضبوطاً.
  */
 export const SUPPORT_WHATSAPP_CONTACTS: SupportWhatsAppContact[] = [
-  { id: 'primary', label: 'المسؤول (الرقم الأساسي)', phone: '967778174030', isPrimary: true },
   // { id: 'mod_1', label: 'المشرف 1', phone: '9677XXXXXXXX' },
   // { id: 'mod_2', label: 'المشرف 2 (مناوبة)', phone: '9677XXXXXXXX' },
 ];

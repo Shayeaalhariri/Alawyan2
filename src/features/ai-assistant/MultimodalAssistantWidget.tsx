@@ -184,7 +184,12 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
   const ttsAvailable = useMemo(() => isTtsSupported(), []);
   const [liveClientSupported, setLiveClientSupported] = useState<boolean>(false);
   const supportWhatsAppContacts = useMemo(() => resolveSupportWhatsAppContacts(), []);
-  const primarySupportContact = supportWhatsAppContacts[0] ?? null;
+  const primarySupportContact = useMemo(() => {
+    const candidate = supportWhatsAppContacts[0];
+    if (!candidate || typeof candidate.phone !== 'string') return null;
+    const digits = candidate.phone.replace(/\D/g, '');
+    return /^[0-9]{7,15}$/.test(digits) ? { ...candidate, phone: digits } : null;
+  }, [supportWhatsAppContacts]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -1369,7 +1374,7 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
         </div>
       </div>
 
-      {/* Non-blocking notices & manual support link in fallback mode */}
+      {/* Non-blocking notices & optional manual support link (hidden safely when empty) */}
       {viewMode === 'chat' && (contextNotice || voiceNotice || (effectiveOnline && liveServerAvailable === false && primarySupportContact)) && (
         <div className="space-y-1.5 border-b border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-800/80 dark:bg-amber-950/40 dark:text-amber-200">
           {contextNotice && (
