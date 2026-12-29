@@ -23,13 +23,10 @@ import {
   isProposalToolName,
 } from './confirmedActions';
 import { normalizeAssistantInput, processAssistantTurn } from './intentPipeline';
-import {
-  createAssistantLiveClient,
-  fetchAssistantLiveStatus,
-  isLiveAudioSupported,
-  type AssistantLiveClientController,
-  type AssistantLiveConnectionState,
-  type AssistantToolCall,
+import type {
+  AssistantLiveClientController,
+  AssistantLiveConnectionState,
+  AssistantToolCall,
 } from './liveClient';
 import {
   AlaWaynAssistantEmblem,
@@ -183,7 +180,24 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
 
   const sttAvailable = useMemo(() => isSttSupported(), []);
   const ttsAvailable = useMemo(() => isTtsSupported(), []);
-  const liveClientSupported = useMemo(() => isLiveAudioSupported(), []);
+  const [liveClientSupported, setLiveClientSupported] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    let cancelled = false;
+    void import('./liveClient')
+      .then((mod) => {
+        if (!cancelled) {
+          setLiveClientSupported(mod.isLiveAudioSupported());
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setLiveClientSupported(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const effectiveOnline = liveContext.isOnline && isBrowserOnline;
   const isFallbackMode =
@@ -194,12 +208,17 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
 
   // Probe live WebSocket backend status when widget opens (automatic fallback detection)
   useEffect(() => {
-    if (!isOpen || !effectiveOnline) return;
+    if (typeof window === 'undefined' || !isOpen || !effectiveOnline) return;
     let cancelled = false;
-    void fetchAssistantLiveStatus().then((status) => {
-      if (cancelled) return;
-      setLiveServerAvailable(Boolean(status?.ok && status.available));
-    });
+    void import('./liveClient')
+      .then((mod) => mod.fetchAssistantLiveStatus())
+      .then((status) => {
+        if (cancelled) return;
+        setLiveServerAvailable(Boolean(status?.ok && status.available));
+      })
+      .catch(() => {
+        if (!cancelled) setLiveServerAvailable(false);
+      });
     return () => {
       cancelled = true;
     };
@@ -439,7 +458,19 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
     setSpeakingMessageId(null);
     setLiveAssistantPreview('');
 
-    const client = createAssistantLiveClient({
+    if (typeof window === 'undefined') return;
+    let createLiveClient: typeof import('./liveClient')['createAssistantLiveClient'];
+    try {
+      const mod = await import('./liveClient');
+      createLiveClient = mod.createAssistantLiveClient;
+    } catch {
+      setLiveServerAvailable(false);
+      setVoiceNotice('تعذر تحميل وحدة الصوت المباشر — تم التحويل تلقائياً للوضع البديل.');
+      startFallbackStt();
+      return;
+    }
+
+    const client = createLiveClient({
       getIdToken: () => getIdTokenRef.current?.() ?? Promise.resolve(null),
       getContextHints: () => ({
         activeSection: runtimeRef.current?.activeSection,

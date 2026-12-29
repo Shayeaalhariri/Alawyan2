@@ -151,6 +151,7 @@ function base64Int16ToFloat32(base64: string): Float32Array {
 }
 
 export async function fetchAssistantLiveStatus(): Promise<AssistantLiveStatusInfo | null> {
+  if (typeof window === 'undefined' || typeof fetch !== 'function') return null;
   try {
     const res = await fetch('/api/assistant/live/status', {
       method: 'GET',
@@ -166,6 +167,7 @@ export async function fetchAssistantLiveStatus(): Promise<AssistantLiveStatusInf
 export function isLiveAudioSupported(): boolean {
   return (
     typeof window !== 'undefined' &&
+    typeof navigator !== 'undefined' &&
     typeof WebSocket !== 'undefined' &&
     typeof AudioContext !== 'undefined' &&
     Boolean(navigator.mediaDevices?.getUserMedia)
@@ -404,6 +406,7 @@ export function createAssistantLiveClient(
 
   return {
     start: async (startOpts?: { enableMic?: boolean }): Promise<boolean> => {
+      if (typeof window === 'undefined') return false;
       if (active) return true;
       stoppedManually = false;
       setState('connecting');

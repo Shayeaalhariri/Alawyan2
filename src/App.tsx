@@ -1431,36 +1431,50 @@ function AppContent() {
       )}
         </>
       )}
-        <MultimodalAssistantWidget
-          contextInput={{
-            currentUser: profile,
-            moderatorRecord,
-            myDriverRecord,
-            isOnline,
-            areas,
-            pricingRules,
-            drivers: approvedDrivers,
-          }}
-          readToolRuntime={{
-            currentUser: profile,
-            moderatorRecord,
-            myDriverRecord,
-            isOnline,
-            areas,
-            areaPlaces,
-            pricingRules,
-            approvedDrivers,
-            notifications,
-            conversations,
-            mySchedules,
-            driverAssignedSchedules,
-            openSchedules,
-            activeSection,
-          }}
-          getIdToken={() =>
-            firebaseUser ? firebaseUser.getIdToken() : Promise.resolve(null)
-          }
-        />
+        <ErrorBoundary
+          label="assistant-widget"
+          fallback={({ reset }) => (
+            <button
+              type="button"
+              dir="rtl"
+              onClick={reset}
+              className="fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom))] left-1/2 z-50 -translate-x-1/2 sm:bottom-5 sm:left-5 sm:translate-x-0 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-900 shadow-md dark:border-amber-700 dark:bg-amber-950/90 dark:text-amber-100"
+            >
+              تعذّر تشغيل المساعد مؤقتاً — اضغط لإعادة المحاولة
+            </button>
+          )}
+        >
+          <MultimodalAssistantWidget
+            contextInput={{
+              currentUser: profile,
+              moderatorRecord,
+              myDriverRecord,
+              isOnline,
+              areas,
+              pricingRules,
+              drivers: approvedDrivers,
+            }}
+            readToolRuntime={{
+              currentUser: profile,
+              moderatorRecord,
+              myDriverRecord,
+              isOnline,
+              areas,
+              areaPlaces,
+              pricingRules,
+              approvedDrivers,
+              notifications,
+              conversations,
+              mySchedules,
+              driverAssignedSchedules,
+              openSchedules,
+              activeSection,
+            }}
+            getIdToken={() =>
+              firebaseUser ? firebaseUser.getIdToken() : Promise.resolve(null)
+            }
+          />
+        </ErrorBoundary>
         </DashboardShell>
       </MediaPolicyProvider>
     </PriceVisibilityProvider>

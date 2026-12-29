@@ -1,16 +1,25 @@
 import React from 'react';
-import { AlertTriangle, RefreshCw } from 'lucide-react';
+import { AlertTriangle, RefreshCw, RotateCcw } from 'lucide-react';
+
+export interface ErrorBoundaryFallbackContext {
+  errorMessage: string;
+  label?: string;
+  reset: () => void;
+}
+
+export interface ErrorBoundaryProps {
+  children: React.ReactNode;
+  label?: string;
+  fallback?: React.ReactNode | ((ctx: ErrorBoundaryFallbackContext) => React.ReactNode);
+}
 
 interface State {
   hasError: boolean;
   errorMessage: string;
 }
 
-export class ErrorBoundary extends React.Component<
-  { children: React.ReactNode },
-  State
-> {
-  constructor(props: { children: React.ReactNode }) {
+export class ErrorBoundary extends React.Component<ErrorBoundaryProps, State> {
+  constructor(props: ErrorBoundaryProps) {
     super(props);
     this.state = { hasError: false, errorMessage: '' };
   }
@@ -18,9 +27,28 @@ export class ErrorBoundary extends React.Component<
   static getDerivedStateFromError(error: Error): State {
     return {
       hasError: true,
-      errorMessage: error.message || 'حدث خطأ غير متوقع في التطبيق.',
+      errorMessage: error?.message || 'حدث خطأ غير متوقع في التطبيق.',
     };
   }
+
+  componentDidCatch(error: Error, info: React.ErrorInfo): void {
+    const tag = this.props.label ? `[ErrorBoundary:${this.props.label}]` : '[ErrorBoundary]';
+    console.error(tag, error, info.componentStack);
+  }
+
+  private handleReset = (): void => {
+    this.setState({ hasError: false, errorMessage: '' });
+  };
+
+  private handleReload = (): void => {
+    try {
+      if (typeof window !== 'undefined') {
+        window.location.reload();
+      }
+    } catch {
+      this.handleReset();
+    }
+  };
 
   render() {
     if (this.state.hasError) {
@@ -28,12 +56,24 @@ export class ErrorBoundary extends React.Component<
       try {
         const parsed = JSON.parse(this.state.errorMessage);
         if (parsed?.error) {
-          friendlyMessage = parsed.error.includes('Missing or insufficient permissions')
+          friendlyMessage = String(parsed.error).includes('Missing or insufficient permissions')
             ? 'عذراً، لا تملك الصلاحية الكافية لتنفيذ هذه العملية.'
-            : parsed.error;
+            : String(parsed.error);
         }
       } catch {
         // Plain text error
+      }
+
+      if (typeof this.props.fallback === 'function') {
+        return this.props.fallback({
+          errorMessage: friendlyMessage,
+          label: this.props.label,
+          reset: this.handleReset,
+        });
+      }
+
+      if (this.props.fallback !== undefined) {
+        return this.props.fallback;
       }
 
       return (
@@ -46,18 +86,29 @@ export class ErrorBoundary extends React.Component<
               <AlertTriangle className="h-6 w-6" />
             </div>
             <h2 className="text-lg font-bold text-slate-900 dark:text-white">
-              تعذّر إكمال العملية
+              تعذّر عرض هذه الصفحة
             </h2>
             <p className="mt-2 text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
               {friendlyMessage}
             </p>
-            <button
-              onClick={() => window.location.reload()}
-              className="mt-6 inline-flex items-center justify-center gap-2 rounded-xl bg-teal-800 px-5 py-2.5 text-sm font-semibold text-white hover:bg-teal-900 transition-colors"
-            >
-              <RefreshCw className="h-4 w-4" />
-              إعادة تحميل التطبيق
-            </button>
+            <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
+              <button
+                type="button"
+                onClick={this.handleReset}
+                className="inline-flex items-center justify-center gap-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2.5 text-sm font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors"
+              >
+                <RotateCcw className="h-4 w-4" />
+                إعادة المحاولة
+              </button>
+              <button
+                type="button"
+                onClick={this.handleReload}
+                className="inline-flex items-center justify-center gap-2 rounded-xl bg-teal-800 px-5 py-2.5 text-sm font-semibold text-white hover:bg-teal-900 transition-colors"
+              >
+                <RefreshCw className="h-4 w-4" />
+                إعادة تحميل التطبيق
+              </button>
+            </div>
           </div>
         </div>
       );

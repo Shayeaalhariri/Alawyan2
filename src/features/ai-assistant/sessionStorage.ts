@@ -1,3 +1,4 @@
+import { safeSession } from '../../lib/safeStorage';
 import type { AssistantMessage, AssistantSlotState } from './types';
 
 const SESSION_KEY_PREFIX = 'alawyan_ast_session_v1:';
@@ -15,28 +16,17 @@ function buildKey(ownerUid: string | null | undefined, role: string): string {
   return `${SESSION_KEY_PREFIX}${safeUid}:${safeRole}`;
 }
 
-function getStorage(): Storage | null {
-  try {
-    if (typeof window === 'undefined' || !window.sessionStorage) return null;
-    return window.sessionStorage;
-  } catch {
-    return null;
-  }
-}
-
 /**
  * Loads the current tab session conversation scoped strictly to (ownerUid, role).
- * Uses sessionStorage only (never localStorage) so history ends with the session
- * and never leaks across different user accounts.
+ * Uses safeSession (sessionStorage only, never localStorage) so history ends with
+ * the session, never throws in restricted WebViews, and never leaks across users.
  */
 export function loadUserAssistantSession(
   ownerUid: string | null | undefined,
   role: string
 ): StoredAssistantSession | null {
-  const store = getStorage();
-  if (!store) return null;
   try {
-    const raw = store.getItem(buildKey(ownerUid, role));
+    const raw = safeSession.get(buildKey(ownerUid, role));
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<StoredAssistantSession>;
     if (!Array.isArray(parsed.messages) || parsed.messages.length === 0) return null;
@@ -60,17 +50,15 @@ export function saveUserAssistantSession(
   messages: AssistantMessage[],
   slots: AssistantSlotState
 ): void {
-  const store = getStorage();
-  if (!store) return;
   try {
     const payload: StoredAssistantSession = {
       messages: messages.slice(-MAX_STORED_MESSAGES),
       slots,
       updatedAt: new Date().toISOString(),
     };
-    store.setItem(buildKey(ownerUid, role), JSON.stringify(payload));
+    safeSession.set(buildKey(ownerUid, role), JSON.stringify(payload));
   } catch {
-    // Ignore storage quota or private-mode restrictions gracefully
+    // Ignore serialization or storage restrictions gracefully
   }
 }
 
@@ -81,13 +69,7 @@ export function clearUserAssistantSession(
   ownerUid: string | null | undefined,
   role: string
 ): void {
-  const store = getStorage();
-  if (!store) return;
-  try {
-    store.removeItem(buildKey(ownerUid, role));
-  } catch {
-    // ignore
-  }
+  safeSession.remove(buildKey(ownerUid, role));
 }
 
 /**
@@ -97,21 +79,11 @@ export function purgeOtherUserAssistantSessions(
   activeOwnerUid: string | null | undefined,
   activeRole: string
 ): void {
-  const store = getStorage();
-  if (!store) return;
-  try {
-    const keepKey = buildKey(activeOwnerUid, activeRole);
-    const toDelete: string[] = [];
-    for (let i = 0; i < store.length; i += 1) {
-      const k = store.key(i);
-      if (k && k.startsWith(SESSION_KEY_PREFIX) && k !== keepKey) {
-        toDelete.push(k);
-      }
+  const keepKey = buildKey(activeOwnerUid, activeRole);
+  const allKeys = safeSession.keys();
+  for (const k of allKeys) {
+    if (k.startsWith(SESSION_KEY_PREFIX) && k !== keepKey) {
+      safeSession.remove(k);
     }
-    for (const k of toDelete) {
-      store.removeItem(k);
-    }
-  } catch {
-    // ignore
   }
 }
