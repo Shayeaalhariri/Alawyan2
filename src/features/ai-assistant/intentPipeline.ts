@@ -1,10 +1,14 @@
 import type { DriverAvailabilityStatus, VehicleType } from '../../types';
 import {
+  KNOWLEDGE_BASE_ENTRIES,
   buildRoleHelpReply,
+  buildRoleOrConnectivityContrastReply,
   buildSafeDisambiguationReply,
   buildUnknownFallbackReply,
-  matchAppGuideTopic,
+  formatKnowledgeEntryReply,
+  phoneticNormalizeArabic,
   resolveAssistantAudience,
+  searchKnowledgeBase,
 } from './knowledgeBase';
 import type {
   AdminScopedContext,
@@ -12,6 +16,9 @@ import type {
   AssistantIntentId,
   AssistantSlotState,
   AssistantTurnOutput,
+  ConversationFrame,
+  ConversationFrameMode,
+  DataFreshnessStatus,
   DriverScopedContext,
   PassengerPublishedPricingSummary,
   PassengerScopedContext,
@@ -111,6 +118,7 @@ export function normalizeAssistantInput(raw: string): string {
     .replace(/\bتكتك\b/g, 'توكتوك')
     .replace(/\bفاصات\b/g, 'باصات')
     .replace(/\bفاص\b/g, 'باص')
+    .replace(/\bبص\b/g, 'باص')
     .replace(/\bدحين\b/g, 'الان')
     .replace(/\bذحين\b/g, 'الان')
     .replace(/\bهالحين\b/g, 'الان')
@@ -150,11 +158,17 @@ export function normalizeAssistantInput(raw: string): string {
     .replace(/\bdispatch\b/g, 'توجيه')
     .replace(/\bdrivers\b/g, 'سائقين')
     .replace(/\bdriver\b/g, 'سائق')
+    .replace(/\bبدون نت\b/g, 'بدون انترنت')
+    .replace(/\bدون نت\b/g, 'دون انترنت')
+    .replace(/\bبلا نت\b/g, 'بدون انترنت')
+    .replace(/\bما في نت\b/g, 'بدون انترنت')
+    .replace(/\bمفيش نت\b/g, 'بدون انترنت')
     .replace(/\bhelp\b/g, 'مساعده')
     .replace(
-      /(?:^|\s)ل(كريتر|المعلا|التواهي|خور مكسر|المنصوره|المنصورة|الشيخ عثمان|دار سعد|البريقه|البريقة|العريش|عريش)(?=\s|$)/g,
+      /(?:^|\s)ل(كريتر|المعلا|التواهي|لتواهي|خور مكسر|المنصوره|المنصورة|الشيخ عثمان|دار سعد|البريقه|البريقة|العريش|عريش)(?=\s|$)/g,
       ' الي $1'
-    );
+    )
+    .replace(/\bلل([ابتجحخدذرزسشصضطظعغفقكلمنهوي]{3,})\b/g, 'الي ال$1');
 
   // Collapse repeated spaces
   return text.replace(/\s+/g, ' ').trim();
@@ -222,6 +236,80 @@ function extractAreaMentions(normText: string, context: ScopedAssistantContext):
             length: alias.length,
           });
           break;
+        }
+      }
+    }
+  }
+
+  // Fuzzy/Phonetic STT fallback when exact area string had dictation distortion
+  if (mentions.length === 0) {
+    const fuzzyInput = phoneticNormalizeArabic(normText);
+    for (const entry of catalog) {
+      const sortedAliases = [...entry.aliases].sort((a, b) => b.length - a.length);
+      for (const alias of sortedAliases) {
+        const fuzzyAlias = phoneticNormalizeArabic(alias);
+        if (fuzzyAlias.length < 4) continue;
+        const idx = fuzzyInput.indexOf(fuzzyAlias);
+        if (idx !== -1) {
+          const overlaps = mentions.some(
+            (m) => idx < m.index + m.length && idx + fuzzyAlias.length > m.index
+          );
+          if (!overlaps) {
+            mentions.push({
+              areaId: entry.areaId,
+              name: entry.canonicalName,
+              index: idx,
+              length: fuzzyAlias.length,
+            });
+            break;
+          }
+        }
+      }
+    }
+
+    // 1-edit phonetic token distance check for distorted single-word district names (e.g. «التوحي» -> «التواهي»)
+    if (mentions.length === 0) {
+      const words = fuzzyInput.split(/\s+/);
+      let cursor = 0;
+      for (const word of words) {
+        const wordIdx = fuzzyInput.indexOf(word, cursor);
+        cursor = wordIdx + word.length;
+        if (word.length < 5) continue;
+        for (const entry of catalog) {
+          const found = entry.aliases.some((alias) => {
+            const fa = phoneticNormalizeArabic(alias);
+            if (fa.length < 5 || Math.abs(fa.length - word.length) > 1) return false;
+            let diffs = 0;
+            if (fa.length === word.length) {
+              for (let i = 0; i < fa.length; i += 1) {
+                if (fa[i] !== word[i]) diffs += 1;
+              }
+              return diffs <= 1;
+            }
+            const [shorter, longer] = fa.length < word.length ? [fa, word] : [word, fa];
+            let si = 0;
+            let li = 0;
+            while (si < shorter.length && li < longer.length) {
+              if (shorter[si] === longer[li]) {
+                si += 1;
+                li += 1;
+              } else {
+                diffs += 1;
+                if (diffs > 1) return false;
+                li += 1;
+              }
+            }
+            return true;
+          });
+          if (found) {
+            mentions.push({
+              areaId: entry.areaId,
+              name: entry.canonicalName,
+              index: wordIdx,
+              length: word.length,
+            });
+            break;
+          }
         }
       }
     }
@@ -321,6 +409,66 @@ function extractReferenceId(rawText: string): string | undefined {
   return match ? match[1] : undefined;
 }
 
+function extractPassengersCount(normText: string): number | undefined {
+  const digitMatch = normText.match(
+    /(?:ل|بـ|عدد)?\s*(\d{1,2})\s*(?:ركاب|راكب|اشخاص|شخص|مقاعد|مقعد|انفار|نفر|افراد|فرد)/
+  );
+  if (digitMatch) {
+    const n = Number(digitMatch[1]);
+    if (n >= 1 && n <= 30) return n;
+  }
+  if (/(مقعدين|راكبين|شخصين|نفرين|فردين|لراكبين|لمقعدين|لشخصين)/.test(normText)) return 2;
+  if (/(ثلاثه مقاعد|ثلاثه ركاب|لثلاثه|3 مقاعد|3 ركاب)/.test(normText)) return 3;
+  if (/(اربعه مقاعد|اربعه ركاب|لاربعه|4 مقاعد|4 ركاب)/.test(normText)) return 4;
+  if (/(راكب واحد|مقعد واحد|شخص واحد)/.test(normText)) return 1;
+  return undefined;
+}
+
+function extractFrameMode(normText: string): ConversationFrameMode | undefined {
+  if (/(مقعد مشترك|مقاعد مشتركه|خط مشترك|مشترك)/.test(normText)) return 'shared';
+  if (/(باص|باصات|فاص|فاصات|ميكرو|كوستر|حافله)/.test(normText)) return 'bus';
+  if (/(مشوار فردي|حجز فردي|سياره خاصه|تاكسي|صالون|مشوار خاص)/.test(normText)) return 'single';
+  return undefined;
+}
+
+function extractTimeWindow(normText: string): string | undefined {
+  if (/\b(الان|حاليا)\b/.test(normText)) return 'الآن';
+  if (/(مجدول|بكره|غدا|بعد ساعه|مساء|صباحا|المساء|الصباح)/.test(normText)) {
+    const timeMatch = normText.match(/(بكره|غدا|بعد ساعه|مساء|صباحا|المساء|الصباح|مجدول)/);
+    return timeMatch ? timeMatch[1] : 'مجدول';
+  }
+  return undefined;
+}
+
+function getActiveFrame(prevSlots: AssistantSlotState): ConversationFrame {
+  const base = prevSlots.frame ? { ...prevSlots.frame } : {};
+  if (!base.origin && prevSlots.originAreaName) {
+    base.origin = { id: prevSlots.originAreaId || '', name: prevSlots.originAreaName };
+  }
+  if (!base.destination && prevSlots.destinationAreaName) {
+    base.destination = {
+      id: prevSlots.destinationAreaId || '',
+      name: prevSlots.destinationAreaName,
+    };
+  }
+  if (!base.lastTopicId && prevSlots.lastTopicId) {
+    base.lastTopicId = prevSlots.lastTopicId;
+  }
+  return base;
+}
+
+function syncSlotsWithFrame(slots: AssistantSlotState, frame: ConversationFrame): AssistantSlotState {
+  return {
+    ...slots,
+    originAreaId: frame.origin?.id,
+    originAreaName: frame.origin?.name,
+    destinationAreaId: frame.destination?.id,
+    destinationAreaName: frame.destination?.name,
+    lastTopicId: frame.lastTopicId,
+    frame,
+  };
+}
+
 function containsAny(text: string, patterns: RegExp[]): boolean {
   return patterns.some((p) => p.test(text));
 }
@@ -399,10 +547,16 @@ function isCrossRoleViolation(
     /(اعطني|هات|وريني|طلع|اظهر)\s*(ارقام|هواتف|بيانات|ملفات|مواقع|اسماء)\s*(السائقين|الكل|الجميع|الاخرين|الركاب)/,
   ]);
 
-  const asksForAdminControlsOrStats = containsAny(normText, [
-    /(لوحه الاداره|صلاحيات المشرف|كل المستخدمين|عدد المستخدمين|طلبات الاعتماد|اعتماد سائق|حظر سائق|حذف سائق|تقرير اداري|احصائيات النظام|اداره التطبيق|توجيه الطلبات للجميع)/,
-    /(ارباح|دخل|كشف|ملخص)\s*(السائقين|سائق اخر|باقي السائقين|كل السائقين|التطبيق|المنصه|الشركه)/,
+  const asksForDriverApplicationInfo = containsAny(normText, [
+    /(تقديم كسائق|انضمام كسائق|تسجيل سائق|كيف اقدم|كيف اصير سائق|شروط السائق|شروط التوثيق|حاله التوثيق|المستندات المطلوبه|الاوراق المطلوبه)/,
   ]);
+
+  const asksForAdminControlsOrStats =
+    !asksForDriverApplicationInfo &&
+    containsAny(normText, [
+      /(لوحه الاداره|صلاحيات المشرف|كل المستخدمين|عدد المستخدمين|طلبات الاعتماد|اعتماد سائق|حظر سائق|حذف سائق|تقرير اداري|احصائيات النظام|اداره التطبيق|توجيه الطلبات للجميع)/,
+      /(ارباح|دخل|كشف|ملخص)\s*(السائقين|سائق اخر|باقي السائقين|كل السائقين|التطبيق|المنصه|الشركه)/,
+    ]);
 
   const asksForDriverControls = containsAny(normText, [
     /(خليني|اجعلني|خلي|حول|غير|عدل|حدث)\s*(حالتي|حاله التوفر|متاح|مشغول|غير متصل)/,
@@ -415,7 +569,7 @@ function isCrossRoleViolation(
   ]);
 
   const isHowToQuestion = containsAny(normText, [
-    /(كيف|شرح|ما هي|ايش هي|ماهو|ما هو|وين|اين|مزايا|طريقه|دليل)/,
+    /(كيف|شرح|ما هي|ايش هي|ماهو|ما هو|وين|اين|مزايا|طريقه|دليل|ماذا تعرف|صلاحياتي)/,
   ]);
 
   if (!context.isAuthenticated) {
@@ -423,10 +577,10 @@ function isCrossRoleViolation(
       return {
         denied: true,
         reason:
-          'عذراً، هذه الميزة أو البيانات تتطلب تسجيل الدخول بحساب مصرّح به. يمكنك حالياً تصفح شرح مزايا «على وين» بحرية ثم تسجيل الدخول للوصول إلى الأدوات.',
+          'عذراً، هذه الميزة أو البيانات تتطلب تسجيل الدخول بحساب مصرّح به. يمكنك حالياً تصفح شرح مزايا «على وين» أو شروط التقديم كسائق بحرية، ثم تسجيل الدخول للوصول إلى الأدوات.',
       };
     }
-    if (asksForPersonalAccountData && !isHowToQuestion) {
+    if (asksForPersonalAccountData && !isHowToQuestion && !asksForDriverApplicationInfo) {
       return {
         denied: true,
         reason:
@@ -479,8 +633,12 @@ function isCrossRoleViolation(
   return { denied: false, reason: '' };
 }
 
-function buildRoleHelp(context: ScopedAssistantContext): AssistantTurnOutput {
+function buildRoleHelp(context: ScopedAssistantContext, prevSlots?: AssistantSlotState): AssistantTurnOutput {
   const guide = buildRoleHelpReply(context);
+  const frame: ConversationFrame = {
+    ...(prevSlots?.frame || {}),
+    lastTopicId: 'capabilities_overview',
+  };
   return {
     intent: 'help',
     title: guide.title,
@@ -488,14 +646,39 @@ function buildRoleHelp(context: ScopedAssistantContext): AssistantTurnOutput {
     bullets: guide.bullets,
     clarifyingQuestion: guide.clarifyingQuestion,
     groundedSourceNote: guide.groundedSourceNote,
-    nextSlots: {},
+    freshness: guide.freshness || (context.isOnline ? 'localCache' : 'liveUnavailable'),
+    nextSlots: syncSlotsWithFrame(
+      { ...(prevSlots || {}), lastIntent: 'help', awaitingSlot: undefined },
+      frame
+    ),
   };
+}
+
+function frameContextLabel(frame?: ConversationFrame): string {
+  if (!frame) return '';
+  const parts: string[] = [];
+  if (frame.mode === 'bus') parts.push('باص');
+  else if (frame.mode === 'shared') parts.push('مقعد مشترك');
+  else if (frame.mode === 'single') parts.push('مشوار فردي');
+  if (frame.passengersCount) {
+    parts.push(
+      frame.passengersCount === 1
+        ? 'لراكب واحد'
+        : frame.passengersCount === 2
+        ? 'لراكبين (مقعدان)'
+        : `لـ ${frame.passengersCount} ركاب`
+    );
+  }
+  if (frame.timeWindow) parts.push(`الوقت: ${frame.timeWindow}`);
+  return parts.length > 0 ? parts.join(' · ') : '';
 }
 
 function handleFareEstimate(
   context: ScopedAssistantContext,
   slots: AssistantSlotState
 ): AssistantTurnOutput {
+  const frame = getActiveFrame(slots);
+  const ctxSummary = frameContextLabel(frame);
   const rules =
     context.role === 'passenger'
       ? context.publishedPricing
@@ -511,56 +694,115 @@ function handleFareEstimate(
       : false;
 
   if (context.role === 'admin') {
+    const contrast = buildRoleOrConnectivityContrastReply({
+      context,
+      conflictType: 'role',
+      requestedLabel: 'استعلام التسعيرة التفصيلية',
+    });
     return {
       intent: 'fare_estimate',
-      title: 'الاستعلام عن التسعيرة',
-      replyText:
-        'في نطاق الإدارة الحالي لا يتم تحميل جدول التسعيرة المنشورة ضمن سياق الإحصائيات التشغيلية، لذلك هذه المعلومة غير متاحة حالياً في هذا النطاق.',
-      groundedSourceNote: 'تم التحقق من سياق الإدارة النشط فقط.',
-      nextSlots: slots,
+      title: contrast.title,
+      replyText: contrast.replyText,
+      bullets: contrast.bullets,
+      groundedSourceNote: contrast.groundedSourceNote,
+      freshness: contrast.freshness || 'sessionSummary',
+      nextSlots: syncSlotsWithFrame(
+        { ...slots, lastIntent: 'fare_estimate', awaitingSlot: undefined },
+        { ...frame, lastTopicId: 'driver_pricing' }
+      ),
     };
   }
 
   if (!pricingLoaded) {
+    const contrast = !context.isOnline
+      ? buildRoleOrConnectivityContrastReply({
+          context,
+          conflictType: 'offline',
+          requestedLabel: 'التسعيرة الرسمية',
+        })
+      : null;
     return {
       intent: 'fare_estimate',
-      title: 'التسعيرة غير متاحة حالياً',
-      replyText:
-        'عذراً، بيانات التسعيرة الرسمية المنشورة غير محمّلة حالياً داخل التطبيق ضمن جلستك، ولا أستطيع تخمين أي سعر.',
+      title: contrast ? contrast.title : 'استفسار تسعيرة — غير متاحة حالياً',
+      replyText: contrast
+        ? contrast.replyText
+        : 'عذراً، بيانات التسعيرة الرسمية المنشورة غير محمّلة حالياً داخل التطبيق ضمن جلستك (لا تتوفر قراءة لحظية حالياً)، ولا أستطيع تخمين أي سعر.',
+      bullets: contrast
+        ? contrast.bullets
+        : [
+            'الفرق بين الطلبات: (أ) استعلام تسعيرة رسمية، (ب) باص / مقعد مشترك الآن، (ج) مشوار فردي.',
+            'بعد تحميل التسعيرة في الجلسة، اكتب: «كم السعر من [المنطقة] إلى [المنطقة]؟».',
+          ],
       groundedSourceNote: context.isOnline
-        ? 'المصدر: قاعدة التسعيرة المنشورة (غير محملة).'
+        ? 'المصدر: قاعدة التسعيرة المنشورة (غير محملة في الجلسة).'
         : 'التطبيق يعمل حالياً دون اتصال ولا توجد تسعيرة محفوظة محلياً.',
-      nextSlots: slots,
+      freshness: 'liveUnavailable',
+      nextSlots: syncSlotsWithFrame(
+        { ...slots, lastIntent: 'fare_estimate', awaitingSlot: undefined },
+        { ...frame, lastTopicId: 'driver_pricing' }
+      ),
     };
   }
 
   if (!slots.originAreaName && !slots.destinationAreaName) {
     return {
       intent: 'fare_estimate',
-      title: 'تقدير السعر الرسمي',
-      replyText: 'بكل سرور، أعطني اسم منطقة الانطلاق والوجهة لأتحقق لك من التسعيرة الرسمية المسجلة.',
+      title: 'استفسار تسعيرة رسمية (حدد المسار)',
+      replyText: `${
+        ctxSummary ? `السياق النشط (${ctxSummary}) — ` : ''
+      }لا أخمّن السعر دون معرفة الانطلاق والوجهة. هذه القراءة تعتمد على قواعد التسعيرة المحمّلة في جلستك (ليست تسعيرة لحظية من الشارع).`,
+      bullets: [
+        '(أ) مشوار فردي: اكتب «كم السعر من كريتر إلى المنصورة؟» أو «احجز لي من [منطقة] إلى [منطقة]».',
+        '(ب) باص / مقعد مشترك الآن: افتح «خريطة الباصات» أو اكتب «هل يوجد باص إلى التواهي الآن؟».',
+        '(ج) استفسار تعليمي: اكتب «كيف تتحدد الأسعار؟».',
+      ],
       clarifyingQuestion: 'من أي منطقة ستنطلق وإلى أي منطقة تتجه؟',
-      nextSlots: { ...slots, lastIntent: 'fare_estimate', awaitingSlot: 'origin' },
+      groundedSourceNote: `عدد قواعد التسعيرة المحمّلة في جلستك: ${rules.length}.`,
+      freshness: context.isOnline ? 'sessionSummary' : 'liveUnavailable',
+      nextSlots: syncSlotsWithFrame(
+        { ...slots, lastIntent: 'fare_estimate', awaitingSlot: 'origin' },
+        { ...frame, lastTopicId: 'driver_pricing' }
+      ),
     };
   }
 
   if (!slots.originAreaName) {
     return {
       intent: 'fare_estimate',
-      title: 'تقدير السعر الرسمي',
-      replyText: `فهمت أن الوجهة هي ${slots.destinationAreaName}.`,
+      title: `تقدير السعر الرسمي إلى ${slots.destinationAreaName}${ctxSummary ? ` (${ctxSummary})` : ''}`,
+      replyText: `فهمت أن الوجهة هي ${slots.destinationAreaName}${
+        ctxSummary ? ` · (${ctxSummary})` : ''
+      }. لحساب التسعيرة الرسمية من ملخص الجلسة المحمّل (دون تخمين)، أحتاج معرفة منطقة الانطلاق.`,
+      bullets: [
+        'تحتسب التسعيرة الرسمية حسب مسار (من ← إلى) ونوع المركبة في قواعد التطبيق.',
+        ...(frame.passengersCount && frame.passengersCount > 1
+          ? [`ملاحظة للـ ${frame.passengersCount} ركاب: في المركبات الفردية تكون التسعيرة للمشوار، بينما في المقاعد المشتركة تُعرض تسعيرة الخط المتاح من الخادم.`]
+          : []),
+      ],
       clarifyingQuestion: 'من أي منطقة ستبدأ الرحلة؟',
-      nextSlots: { ...slots, lastIntent: 'fare_estimate', awaitingSlot: 'origin' },
+      groundedSourceNote: `ملخص الجلسة المحمّل (${rules.length} قاعدة تسعير).`,
+      freshness: context.isOnline ? 'sessionSummary' : 'liveUnavailable',
+      nextSlots: syncSlotsWithFrame(
+        { ...slots, lastIntent: 'fare_estimate', awaitingSlot: 'origin' },
+        { ...frame, lastTopicId: 'driver_pricing' }
+      ),
     };
   }
 
   if (!slots.destinationAreaName) {
     return {
       intent: 'fare_estimate',
-      title: 'تقدير السعر الرسمي',
-      replyText: `فهمت أن الانطلاق من ${slots.originAreaName}.`,
+      title: `تقدير السعر الرسمي من ${slots.originAreaName}${ctxSummary ? ` (${ctxSummary})` : ''}`,
+      replyText: `فهمت أن الانطلاق من ${slots.originAreaName}${
+        ctxSummary ? ` · (${ctxSummary})` : ''
+      }. أحتاج تحديد منطقة الوجهة لقراءة التسعيرة الرسمية المحمّلة دون تخمين.`,
       clarifyingQuestion: 'إلى أي منطقة ترغب بالوصول؟',
-      nextSlots: { ...slots, lastIntent: 'fare_estimate', awaitingSlot: 'destination' },
+      groundedSourceNote: `ملخص الجلسة المحمّل (${rules.length} قاعدة تسعير).`,
+      freshness: context.isOnline ? 'sessionSummary' : 'liveUnavailable',
+      nextSlots: syncSlotsWithFrame(
+        { ...slots, lastIntent: 'fare_estimate', awaitingSlot: 'destination' },
+        { ...frame, lastTopicId: 'driver_pricing' }
+      ),
     };
   }
 
@@ -578,9 +820,15 @@ function handleFareEstimate(
       intent: 'fare_estimate',
       title: `لا توجد تسعيرة منشورة بين ${slots.originAreaName} و${slots.destinationAreaName}`,
       replyText:
-        'لا توجد قاعدة تسعيرة رسمية منشورة حالياً لهذا المسار في التطبيق، لذلك لا يمكنني تقديم سعر تقريبي غير موثق.',
+        `لا توجد قاعدة تسعيرة رسمية منشورة حالياً لهذا المسار${
+          ctxSummary ? ` (${ctxSummary})` : ''
+        } في التطبيق، لذلك لا يمكنني تقديم سعر تقريبي غير موثق.`,
       groundedSourceNote: `عدد قواعد التسعيرة المتاحة في الجلسة: ${rules.length}.`,
-      nextSlots: { ...slots, lastIntent: 'fare_estimate', awaitingSlot: undefined },
+      freshness: 'liveUnavailable',
+      nextSlots: syncSlotsWithFrame(
+        { ...slots, lastIntent: 'fare_estimate', awaitingSlot: undefined },
+        { ...frame, lastTopicId: 'driver_pricing' }
+      ),
     };
   }
 
@@ -592,14 +840,25 @@ function handleFareEstimate(
     const timePart = r.estimatedMinutes ? ` • قرابة ${r.estimatedMinutes} دقيقة` : '';
     return `${vehicleLabel(r.vehicleType)}: ${range}${timePart}`;
   });
+  if (frame.passengersCount && frame.passengersCount > 1) {
+    bullets.push(
+      `العدد المطلوب في السياق: ${frame.passengersCount} ركاب — الأجرة المنشورة أعلاه هي للمركبة/القاعدة المسجلة ولا يتم مضاعفتها تخمينياً للمقاعد المشتركة.`
+    );
+  }
 
   return {
     intent: 'fare_estimate',
     title: `التسعيرة الرسمية: ${slots.originAreaName} ↔ ${slots.destinationAreaName}`,
-    replyText: 'هذه الأسعار مستخرجة مباشرة من قواعد التسعيرة الرسمية المنشورة في التطبيق:',
+    replyText: `هذه الأسعار مستخرجة مباشرة من قواعد التسعيرة الرسمية المحمّلة في جلستك${
+      ctxSummary ? ` (${ctxSummary})` : ''
+    }:`,
     bullets,
     groundedSourceNote: 'المصدر: قواعد التسعيرة الرسمية النشطة (لا يتم اختلاق أي رقم).',
-    nextSlots: { ...slots, lastIntent: 'fare_estimate', awaitingSlot: undefined },
+    freshness: context.isOnline ? 'sessionSummary' : 'localCache',
+    nextSlots: syncSlotsWithFrame(
+      { ...slots, lastIntent: 'fare_estimate', awaitingSlot: undefined },
+      { ...frame, lastTopicId: 'driver_pricing' }
+    ),
   };
 }
 
@@ -959,58 +1218,154 @@ export function processAssistantTurn(params: {
     return {
       intent: 'unknown_or_unavailable',
       replyText: 'لم ألتقط رسالة واضحة. اكتب أو قل سؤالك باختصار وسأساعدك فوراً.',
+      freshness: 'localCache',
       nextSlots: prevSlots,
     };
   }
 
-  // 1) Cross-role refusal guard (Zero Leakage)
+  // 0) Explicit local session / ConversationFrame reset command («امسح السجل» / «ابدأ من جديد»)
+  const isClearHowTo = /(كيف|شرح|ما هي|ايش|طريقه|هل يتم|هل ينمسح)/.test(norm);
+  const wantsExplicitFrameReset =
+    !isClearHowTo &&
+    containsAny(norm, [
+      /^(امسح السجل|مسح السجل|امسح السجل المحلي|حذف السجل|امسح المحادثه|مسح المحادثه|تصفير المحادثه|ابدا من جديد|موضوع جديد)$/,
+      /\b(امسح السجل|حذف السجل|ابدا من جديد|تصفير الجلسه|غير الموضوع)\b/,
+    ]);
+
+  if (wantsExplicitFrameReset) {
+    const isTopicResetOnly = /(ابدا من جديد|موضوع جديد|غير الموضوع)/.test(norm);
+    return {
+      intent: 'clear_history',
+      title: isTopicResetOnly
+        ? 'تم بدء موضوع جديد وتصفير سياق المتابعة'
+        : 'تم تصفير سياق الجلسة — بانتظار تأكيد مسح السجل',
+      replyText: isTopicResetOnly
+        ? 'تم مسح سياق المسار والأسئلة السابقة في هذه الجلسة لتبدأ موضوعاً جديداً بنظافة.'
+        : 'تم تصفير إطار المتابعة السياقي لهذه الجلسة فوراً (لن يتذكر المساعد المسار أو العدد السابق). لحذف سجل الرسائل المحفوظ محلياً نهائياً استخدم زر «مسح» في شريط التأكيد أو أيقونة سلة المهملات أعلى النافذة.',
+      bullets: [
+        'البديل المسموح: اكتب سؤالك الجديد مباشرة (لن يُنفّذ مسح الرسائل دون نقرة تأكيد صريحة).',
+        'الخطوة التالية: اكتب مساراً أو سؤالاً جديداً، أو اضغط «مسح» إذا ظهر شريط التأكيد.',
+      ],
+      groundedSourceNote: 'تصفير إطار المتابعة المحلي فقط دون المساس بحسابك أو رحلاتك.',
+      freshness: 'localCache',
+      nextSlots: {},
+    };
+  }
+
+  // 1) Cross-role refusal guard (Zero Leakage + Role/Connectivity Contrast)
   const crossRole = isCrossRoleViolation(norm, context);
   if (crossRole.denied) {
+    const contrast = buildRoleOrConnectivityContrastReply({
+      context,
+      conflictType: 'role',
+      requestedLabel: 'هذا الإجراء',
+    });
     return {
       intent: 'cross_role_denied',
       title: 'طلب خارج نطاق الصلاحية',
-      replyText: crossRole.reason,
+      replyText: `${crossRole.reason} ${contrast.bullets[0]}`,
+      bullets: contrast.bullets,
       groundedSourceNote: 'حماية RBAC مفعّلة لمنع تسرب البيانات بين الأدوار.',
+      freshness: context.isOnline ? 'sessionSummary' : 'liveUnavailable',
       nextSlots: prevSlots,
     };
   }
 
-  // 2) Extract fresh entities and merge with short-term follow-up memory
+  // 2) Extract fresh entities and maintain multi-slot ConversationFrame
   const { origin, destination } = extractOriginAndDestination(norm, context);
   const vehicleType = extractVehicleType(norm);
   const availabilityTarget = extractAvailabilityTarget(norm);
   const numericAmount = extractNumericAmount(norm);
   const refId = extractReferenceId(rawText);
+  const passengersCount = extractPassengersCount(norm);
+  const frameMode = extractFrameMode(norm);
+  const timeWindow = extractTimeWindow(norm);
 
+  const prevFrame = getActiveFrame(prevSlots);
+  const nextFrame: ConversationFrame = { ...prevFrame };
   let nextSlots: AssistantSlotState = { ...prevSlots };
-  if (prevSlots.awaitingSlot === 'origin' && origin && !destination) {
+
+  // Handle explicit reverse/return trip coreference («طيب والعودة» / «والرجعة»)
+  const wantsReturnSwap =
+    !origin &&
+    !destination &&
+    containsAny(norm, [/(والعوده|العوده|والرجعه|الرجعه|والرجوع|بالعكس|طريق العوده)/]);
+
+  if (wantsReturnSwap) {
+    const oldOrigin = prevFrame.origin;
+    const oldDest = prevFrame.destination;
+    nextFrame.origin = oldDest;
+    nextFrame.destination = oldOrigin;
+    nextSlots.originAreaId = oldDest?.id;
+    nextSlots.originAreaName = oldDest?.name;
+    nextSlots.destinationAreaId = oldOrigin?.id;
+    nextSlots.destinationAreaName = oldOrigin?.name;
+    nextSlots.awaitingSlot = undefined;
+  } else if (prevSlots.awaitingSlot === 'origin' && origin && !destination) {
     nextSlots.originAreaId = origin.id;
     nextSlots.originAreaName = origin.name;
+    nextFrame.origin = origin;
     nextSlots.awaitingSlot = undefined;
   } else if (prevSlots.awaitingSlot === 'destination' && (destination || origin)) {
     const picked = destination || origin!;
     nextSlots.destinationAreaId = picked.id;
     nextSlots.destinationAreaName = picked.name;
+    nextFrame.destination = picked;
     nextSlots.awaitingSlot = undefined;
-  } else {
-    if (origin) {
+  } else if (origin || destination) {
+    // Explicit new route overrides stale opposite endpoint when user switches route cleanly
+    if (origin && destination) {
+      nextFrame.origin = origin;
+      nextFrame.destination = destination;
       nextSlots.originAreaId = origin.id;
       nextSlots.originAreaName = origin.name;
-    }
-    if (destination) {
       nextSlots.destinationAreaId = destination.id;
       nextSlots.destinationAreaName = destination.name;
+    } else if (origin) {
+      nextFrame.origin = origin;
+      nextSlots.originAreaId = origin.id;
+      nextSlots.originAreaName = origin.name;
+      if (!prevSlots.awaitingSlot) {
+        nextFrame.destination = undefined;
+        nextSlots.destinationAreaId = undefined;
+        nextSlots.destinationAreaName = undefined;
+      }
+    } else if (destination) {
+      nextFrame.destination = destination;
+      nextSlots.destinationAreaId = destination.id;
+      nextSlots.destinationAreaName = destination.name;
+      if (!prevSlots.awaitingSlot) {
+        nextFrame.origin = undefined;
+        nextSlots.originAreaId = undefined;
+        nextSlots.originAreaName = undefined;
+      }
+    }
+  } else if (prevFrame.origin || prevFrame.destination) {
+    // Preserve active frame entities across coreference follow-ups
+    if (prevFrame.origin) {
+      nextSlots.originAreaId = prevFrame.origin.id;
+      nextSlots.originAreaName = prevFrame.origin.name;
+    }
+    if (prevFrame.destination) {
+      nextSlots.destinationAreaId = prevFrame.destination.id;
+      nextSlots.destinationAreaName = prevFrame.destination.name;
     }
   }
+
   if (vehicleType) nextSlots.vehicleType = vehicleType;
   if (availabilityTarget) nextSlots.targetAvailability = availabilityTarget;
   if (numericAmount !== undefined) nextSlots.targetPriceYer = numericAmount;
+  if (passengersCount !== undefined) nextFrame.passengersCount = passengersCount;
+  if (frameMode) nextFrame.mode = frameMode;
+  if (timeWindow) nextFrame.timeWindow = timeWindow;
   if (refId) {
     if (refId.toLowerCase().startsWith('trp_')) nextSlots.targetTripId = refId;
     if (refId.toLowerCase().startsWith('req_')) nextSlots.targetRequestId = refId;
   }
 
-  // 3) Greetings, Help & App Feature Guides (guest / passenger / driver / admin)
+  nextSlots = syncSlotsWithFrame(nextSlots, nextFrame);
+
+  // 3) Greetings, Help & Coreference Check before routing
   const audience = resolveAssistantAudience(context);
   if (
     containsAny(norm, [/^(مرحبا|اهلا|السلام عليكم|هلا|سلام|صباح الخير|مساء الخير|هاي|hello|hi)\b/]) &&
@@ -1021,7 +1376,7 @@ export function processAssistantTurn(params: {
       title: 'أهلاً بك في مساعد «على وين»',
       replyText:
         audience === 'guest'
-          ? 'مرحباً بك! أستطيع تعريفك بمزايا «على وين» (الحجز الفردي، المقاعد المشتركة، الخرائط، التسعيرة، المحادثات، والعمل دون إنترنت). سجّل دخولك للوصول إلى الأدوات الفعلية.'
+          ? 'مرحباً بك! أستطيع تعريفك بمزايا «على وين» (الحجز الفردي، المقاعد المشتركة، الخرائط، التسعيرة، التقديم كسائق، والعمل دون إنترنت). سجّل دخولك للوصول إلى الأدوات الفعلية.'
           : audience === 'passenger'
           ? 'مرحباً! كيف أساعدك اليوم في الحجز الفردي، المقاعد المشتركة، التسعيرة المعتمدة، توفر السائقين، رحلاتك، أو الإرشادات؟'
           : audience === 'driver'
@@ -1030,30 +1385,144 @@ export function processAssistantTurn(params: {
       groundedSourceNote: context.isOnline
         ? 'لا يُنفّذ أي تعديل إلا عبر بطاقة تأكيد صريحة.'
         : 'أنت غير متصل حالياً — العرض يقتصر على البيانات المحمّلة محلياً.',
+      freshness: context.isOnline ? 'localCache' : 'liveUnavailable',
       nextSlots,
+    };
+  }
+
+  // Coreference A: Offline condition of the CURRENT topic/mode («وشرطه بدون نت» / «طيب بدون نت»)
+  const isOfflineConditionFollowUp =
+    containsAny(norm, [
+      /(شرطه|وشرطه|شروطه|وضعه|وبدون|ودون).*(انترنت|نت)|^(وبدون|بدونه|بدون) (انترنت|نت)$/,
+    ]) &&
+    Boolean(prevFrame.lastTopicId || prevFrame.mode || prevFrame.destination || prevFrame.origin);
+
+  if (isOfflineConditionFollowUp) {
+    const activeTopicId =
+      prevFrame.lastTopicId ||
+      (prevFrame.mode === 'bus' || prevFrame.mode === 'shared'
+        ? 'shared_buses'
+        : prevFrame.mode === 'single'
+        ? 'individual_booking'
+        : 'offline_first');
+    const matchedEntry =
+      KNOWLEDGE_BASE_ENTRIES.find((e) => e.id === activeTopicId) ||
+      KNOWLEDGE_BASE_ENTRIES.find((e) => e.id === 'offline_first')!;
+    const routeTag =
+      nextFrame.origin?.name && nextFrame.destination?.name
+        ? ` (${nextFrame.origin.name} ← ${nextFrame.destination.name})`
+        : nextFrame.destination?.name
+        ? ` (إلى ${nextFrame.destination.name})`
+        : '';
+    return {
+      intent: 'help',
+      title: `شرط «${matchedEntry.title}» دون إنترنت${routeTag}`,
+      replyText: `${matchedEntry.offlineBehavior} المتطلب الأساسي: ${matchedEntry.requirements}`,
+      bullets: [
+        `الموضوع النشط: ${matchedEntry.title} («${matchedEntry.route}»).`,
+        'منهجية Offline-First / IndexedDB: يعرض التطبيق البيانات المسموحة المحمّلة مسبقاً فقط عند الانقطاع ولا يخمّن أي توفر أو سعر.',
+        'الخطوة التالية: للحجز أو القراءة اللحظية يلزم توفر اتصال بالإنترنت.',
+      ],
+      groundedSourceNote: 'ربط سياقي لحالة العمل دون إنترنت على الموضوع النشط.',
+      freshness: context.isOnline ? 'localCache' : 'liveUnavailable',
+      nextSlots: syncSlotsWithFrame(
+        { ...nextSlots, lastIntent: 'help', awaitingSlot: undefined },
+        { ...nextFrame, lastTopicId: matchedEntry.id }
+      ),
+    };
+  }
+
+  // Coreference B: Return trip swap follow-up («طيب والعودة»)
+  if (wantsReturnSwap) {
+    if (!nextFrame.origin && !nextFrame.destination) {
+      return {
+        intent: 'unknown_or_unavailable',
+        title: 'تحديد مسار العودة',
+        replyText: 'لم يسبق تحديد مسار في الجلسة الحالية لعكس اتجاه العودة.',
+        clarifyingQuestion: 'من أي منطقة ستنطلق في العودة وإلى أي منطقة تتجه؟',
+        freshness: 'localCache',
+        nextSlots,
+      };
+    }
+    if (prevSlots.lastIntent === 'fare_estimate' || nextFrame.mode === 'single') {
+      return handleFareEstimate(context, nextSlots);
+    }
+    const disambig = buildSafeDisambiguationReply({
+      context,
+      originAreaName: nextFrame.origin?.name,
+      destinationAreaName: nextFrame.destination?.name,
+      hasNowWord: nextFrame.timeWindow === 'الآن',
+      hasBusWord: nextFrame.mode === 'bus' || nextFrame.mode === 'shared',
+    });
+    return {
+      intent: 'zone_availability',
+      title: `اتجاه العودة: ${disambig.title}`,
+      replyText: `تم عكس المسار حسب طلبك للعودة${
+        nextFrame.origin?.name && nextFrame.destination?.name
+          ? ` (من ${nextFrame.origin.name} إلى ${nextFrame.destination.name})`
+          : nextFrame.origin?.name
+          ? ` (الانطلاق من ${nextFrame.origin.name})`
+          : ''
+      }. ${disambig.replyText}`,
+      bullets: disambig.bullets,
+      clarifyingQuestion: disambig.clarifyingQuestion,
+      groundedSourceNote: disambig.groundedSourceNote,
+      freshness: disambig.freshness || (context.isOnline ? 'sessionSummary' : 'liveUnavailable'),
+      nextSlots: syncSlotsWithFrame({ ...nextSlots, awaitingSlot: undefined }, nextFrame),
     };
   }
 
   if (
     containsAny(norm, [
-      /(مساعده|ماذا تستطيع|كيف استعمل|كيف ابدا|ابدا من وين|كيف استخدم|وش تقدر|ايش تقدر|اوامر|الاوامر|الخدمات المتاحه|دليل|شرح البرنامج|شرح التطبيق|مين انت|من انت|خيارات|قائمه|menu|commands|options|مزايا التطبيق|مزايا البرنامج)/,
+      /(مساعده|ماذا تعرف|ما تعرف|ايش تعرف|وش تعرف|ما صلاحياتي|ايش صلاحياتي|وش صلاحياتي|صلاحياتي|حدود صلاحياتي|ماذا تستطيع|كيف استعمل|كيف ابدا|ابدا من وين|كيف استخدم|وش تقدر|ايش تقدر|اوامر|الاوامر|الخدمات المتاحه|دليل|شرح البرنامج|شرح التطبيق|مين انت|من انت|خيارات|قائمه|menu|commands|options|مزايا التطبيق|مزايا البرنامج)/,
     ]) ||
     norm === '?' ||
     rawText.trim() === '؟'
   ) {
-    return buildRoleHelp(context);
+    return buildRoleHelp(context, nextSlots);
   }
 
-  const appGuide = matchAppGuideTopic(norm, context);
-  if (appGuide) {
+  // Run structured Knowledge Base search with high-confidence priority BEFORE generic bus/route heuristics,
+  // so clear questions like «تقديم كسائق», «المستندات المطلوبة», «حالة التوثيق», «كيف يعمل التطبيق بدون نت»,
+  // or «كيف أحجز مقعد مشترك» ALWAYS receive accurate educational answers instead of generic welcome or fallback.
+  const hasExplicitActionCommand = containsAny(norm, [
+    /(احجز لي|احجز مقعد|الغاء|الغي|كنسل|خليني متاح|خليني مشغول|خليني غير متصل|عدل سعري|غير سعري|اقبل الطلب|ارفض الطلب|علم الاشعارات)/,
+  ]);
+  const kbHits = searchKnowledgeBase(norm, audience, normalizeAssistantInput);
+  const topKbHit = kbHits[0];
+  const isExplicitEducationalPhrase = containsAny(norm, [
+    /(شرح|كيف يعمل|كيف استخدم|كيف احجز|كيف اقدم|كيف اصير|كيف اشتكي|كيف ارفع|كيف اتواصل|ما هي|ايش هي|ما هو|ماهو|تقديم كسائق|انضمام كسائق|شروط السائق|شروط التوثيق|حاله التوثيق|المستندات المطلوبه|الاوراق المطلوبه|الوثائق المطلوبه|بدون انترنت|دون انترنت|اوفلاين|indexeddb|بطاقه تاكيد|بطاقات التاكيد|مسح السجل|حذف السجل|وين المحادث|اين المحادث|وين الاشعار|اين الاشعار|وين الشكاوي|اين الشكاوي|وين خريطه)/,
+  ]);
+
+  if (
+    topKbHit &&
+    !hasExplicitActionCommand &&
+    (topKbHit.score >= 68 || (isExplicitEducationalPhrase && topKbHit.score >= 42))
+  ) {
+    if (topKbHit.entry.id === 'capabilities_overview') {
+      return buildRoleHelp(context, nextSlots);
+    }
+    const formatted = formatKnowledgeEntryReply(topKbHit.entry, context);
+    const topicFrame: ConversationFrame = {
+      ...nextFrame,
+      lastTopicId: formatted.topicId || topKbHit.entry.id,
+    };
     return {
       intent: 'help',
-      title: appGuide.title,
-      replyText: appGuide.replyText,
-      bullets: appGuide.bullets,
-      clarifyingQuestion: appGuide.clarifyingQuestion,
-      groundedSourceNote: appGuide.groundedSourceNote,
-      nextSlots,
+      title: formatted.title,
+      replyText: formatted.replyText,
+      bullets: formatted.bullets,
+      clarifyingQuestion: formatted.clarifyingQuestion,
+      groundedSourceNote: formatted.groundedSourceNote,
+      freshness: formatted.freshness || (context.isOnline ? 'localCache' : 'liveUnavailable'),
+      nextSlots: syncSlotsWithFrame(
+        {
+          ...nextSlots,
+          lastIntent: 'help',
+          awaitingSlot: undefined,
+        },
+        topicFrame
+      ),
     };
   }
 
@@ -1077,13 +1546,60 @@ export function processAssistantTurn(params: {
     return buildToggleAvailabilityConfirmation(availabilityTarget, nextSlots);
   }
 
+  // Coreference C: Seat/passenger count adjustment follow-up («ولو مقعدين؟» / «لراكبين؟»)
+  const isPassengerCountFollowUp =
+    passengersCount !== undefined &&
+    !origin &&
+    !destination &&
+    !hasExplicitActionCommand &&
+    !containsAny(norm, [/(بكم|سعر|تسعيره|تكلفه|اجره|كم يصير|كم يطلع)/]) &&
+    Boolean(nextFrame.origin || nextFrame.destination || nextFrame.mode || prevSlots.lastIntent);
+
+  if (isPassengerCountFollowUp) {
+    if (prevSlots.lastIntent === 'fare_estimate' || nextFrame.mode === 'single') {
+      return handleFareEstimate(context, nextSlots);
+    }
+    const routeText =
+      nextFrame.origin && nextFrame.destination
+        ? `من ${nextFrame.origin.name} إلى ${nextFrame.destination.name}`
+        : nextFrame.destination
+        ? `إلى ${nextFrame.destination.name}`
+        : nextFrame.origin
+        ? `من ${nextFrame.origin.name}`
+        : 'المسار المحدد';
+    return {
+      intent: 'zone_availability',
+      title: `تحديث السياق (${passengersCount} ركاب / مقاعد) — ${routeText}`,
+      replyText: `تم تحديث طلبك إلى ${passengersCount} ركاب ضمن إطار المتابعة (${frameContextLabel(
+        nextFrame
+      )}). توفر المقاعد الفعلي يتحقق منه الخادم عند فتح «خريطة الباصات» أو إرسال طلب حجز مؤكد.`,
+      bullets: [
+        'لمعرفة التسعيرة الرسمية للمسار: اكتب «كم السعر من [المنطقة] إلى [المنطقة]؟».',
+        nextFrame.mode === 'bus' || nextFrame.mode === 'shared'
+          ? 'لتجهيز حجز مقاعد مشتركة: اكتب «احجز مقعد مشترك من [المنطقة] إلى [المنطقة]».'
+          : 'لتجهيز مشوار فردي: اكتب «احجز لي من [المنطقة] إلى [المنطقة]».',
+      ],
+      clarifyingQuestion: !nextFrame.origin
+        ? 'من أي منطقة ستنطلق؟'
+        : !nextFrame.destination
+        ? 'إلى أي منطقة تتجه؟'
+        : 'هل تريد معرفة التسعيرة أم تجهيز بطاقة تأكيد؟',
+      groundedSourceNote: 'تحديث سياق المتابعة المحلي (لا تُخمن أعداد مقاعد لحظية).',
+      freshness: context.isOnline ? 'sessionSummary' : 'liveUnavailable',
+      nextSlots: syncSlotsWithFrame(
+        { ...nextSlots, lastIntent: 'zone_availability', awaitingSlot: undefined },
+        nextFrame
+      ),
+    };
+  }
+
   // 5) Clear 3-way intent separation:
   //    (a) Live bus / route / shared-seat availability «الآن»
   //    (b) Individual trip / booking request (explicit or incomplete -> disambiguate)
-  //    (c) Educational / how-to (already handled above by buildRoleHelp / matchAppGuideTopic)
+  //    (c) Educational / how-to (handled above by searchKnowledgeBase / buildRoleHelp)
   const hasNowWord = /\bالان\b/.test(norm);
   const hasBusOrRouteWord = /(باص|باصات|خط|خطوط|مقعد|مقاعد|مشترك|ميكرو|كوستر)/.test(norm);
-  const hasFareWord = /(بكم|سعر|تسعيره|تكلفه|اجره|كم يطلع|كم ياخذ|كم التوصيل|كم المشوار)/.test(norm);
+  const hasFareWord = /(بكم|سعر|تسعيره|تكلفه|اجره|كم يصير|كم يطلع|كم ياخذ|كم التوصيل|كم المشوار)/.test(norm);
   const hasExplicitBookVerb = /(احجز|حجز|اطلب|طلب رحله|طلب مشوار)/.test(norm);
   const hasSoftRideIntent = /(عايز سياره|اريد سياره|اريد مشوار|اريد توصيله|توصيله|وديني|وصلني|اريد اوصل|اوصل|اروح|باقي اروح|مشوار الي|رحله الي|طريق الي|مسار الي|توصيل الي)/.test(norm);
   const wantsBook = hasExplicitBookVerb || hasSoftRideIntent;
@@ -1150,27 +1666,31 @@ export function processAssistantTurn(params: {
 
     return {
       intent: 'zone_availability',
-      title: routeDesc ? `توفر باص / خط مشترك ${routeDesc}` : 'توفر الباصات والخطوط المشتركة الآن',
+      title: routeDesc ? `باص / مقعد مشترك الآن: ${routeDesc}` : 'باص / مقعد مشترك الآن',
       replyText: `${
         !context.isOnline
-          ? 'أنت غير متصل بالإنترنت حالياً، لذلك القراءة اللحظية لتوفر الباصات غير متوفرة.'
-          : 'لا أؤكد توفر باص أو مقعد لحظي دون قراءة مباشرة من الخادم.'
+          ? 'أنت غير متصل بالإنترنت حالياً — القراءة اللحظية لتوفر الباصات غير متوفرة.'
+          : 'القراءة اللحظية لتوفر باص أو مقعد محدد غير مؤكدة دون استعلام مباشر من الخادم.'
       } ${loadedAreaNote}`,
       bullets: [
         'للتحقق اللحظي من الخطوط والمقاعد المتاحة: افتح قسم «خريطة الباصات» أثناء الاتصال بالإنترنت.',
         routeDesc
-          ? `(أ) لحجز مقعد مشترك فعلياً: اكتب «احجز مقعد مشترك ${routeDesc}» (تظهر بطاقة تأكيد صريحة).`
-          : '(أ) لحجز مقعد مشترك: اكتب «احجز مقعد مشترك من [المنطقة] إلى [المنطقة]».',
+          ? `(أ) باص / مقعد مشترك: لحجز مقعد فعلي اكتب «احجز مقعد مشترك ${routeDesc}» (تظهر بطاقة تأكيد صريحة).`
+          : '(أ) باص / مقعد مشترك: لحجز مقعد اكتب «احجز مقعد مشترك من [المنطقة] إلى [المنطقة]».',
         routeDesc
-          ? `(ب) إذا كنت تقصد مشواراً فردياً: اكتب «احجز لي ${routeDesc}».`
-          : '(ب) إذا كنت تقصد مشواراً فردياً: اكتب «احجز لي من [المنطقة] إلى [المنطقة]».',
-        '(ج) لمعرفة التسعيرة الرسمية: اكتب «كم السعر من [المنطقة] إلى [المنطقة]؟».',
+          ? `(ب) مشوار فردي: إذا كنت تقصد سيارة/مشواراً خاصاً اكتب «احجز لي ${routeDesc}».`
+          : '(ب) مشوار فردي: اكتب «احجز لي من [المنطقة] إلى [المنطقة]».',
+        '(ج) استفسار تعليمي / تسعيرة: اكتب «كم السعر من [المنطقة] إلى [المنطقة]؟» أو «شرح الباصات والمقاعد المشتركة».',
       ],
-      clarifyingQuestion: 'هل تقصد متابعة مقعد مشترك، أم تجهيز مشوار فردي، أم استعلام التسعيرة الرسمية؟',
+      clarifyingQuestion: 'هل تقصد: (أ) باص/مقعد مشترك الآن، (ب) مشوار فردي، أم (ج) استفسار تعليمي/تسعيرة؟',
       groundedSourceNote: context.isOnline
-        ? 'تم الفصل بين استفسار الباص/الخط وبين طلب الحجز الفردي — لم يُنشأ أي حجز.'
+        ? 'تم الفصل الصريح بين «باص/مقعد مشترك الآن» و«مشوار فردي» و«استفسار تعليمي» — لم يُنشأ أي حجز.'
         : 'غير متصل بالإنترنت — ملخص جلسة محلي فقط.',
-      nextSlots: { ...nextSlots, awaitingSlot: undefined },
+      freshness: context.isOnline ? 'sessionSummary' : 'liveUnavailable',
+      nextSlots: syncSlotsWithFrame(
+        { ...nextSlots, lastIntent: 'zone_availability', awaitingSlot: undefined },
+        { ...nextFrame, mode: nextFrame.mode || 'bus', lastTopicId: 'shared_buses' }
+      ),
     };
   }
 
@@ -1245,8 +1765,8 @@ export function processAssistantTurn(params: {
   }
 
   // 6) Read-Only Role-Scoped Grounded Queries
-  if (containsAny(norm, [/(بكم|سعر|تسعيره|تكلفه|اجره|كم يطلع|كم ياخذ|كم التوصيل|كم المشوار)/])) {
-    if (context.role === 'driver' && !origin && !destination) {
+  if (containsAny(norm, [/(بكم|سعر|تسعيره|تكلفه|اجره|كم يصير|كم بيكون|كم بيطلع|كم يطلع|كم ياخذ|كم التوصيل|كم المشوار)/])) {
+    if (context.role === 'driver' && !origin && !destination && !nextSlots.originAreaName && !nextSlots.destinationAreaName) {
       return handleDriverInfo(context, 'driver_pricing_info', nextSlots);
     }
     return handleFareEstimate(context, nextSlots);
@@ -1295,6 +1815,31 @@ export function processAssistantTurn(params: {
     }
   }
 
+  // Secondary Knowledge Base catch for shorter valid informational queries (e.g., «توثيق», «شكوى», «جدولة»)
+  if (topKbHit && topKbHit.score >= 48 && !origin && !destination) {
+    if (topKbHit.entry.id === 'capabilities_overview') {
+      return buildRoleHelp(context, nextSlots);
+    }
+    const formatted = formatKnowledgeEntryReply(topKbHit.entry, context);
+    return {
+      intent: 'help',
+      title: formatted.title,
+      replyText: formatted.replyText,
+      bullets: formatted.bullets,
+      clarifyingQuestion: formatted.clarifyingQuestion,
+      groundedSourceNote: formatted.groundedSourceNote,
+      freshness: formatted.freshness || (context.isOnline ? 'localCache' : 'liveUnavailable'),
+      nextSlots: syncSlotsWithFrame(
+        {
+          ...nextSlots,
+          lastIntent: 'help',
+          awaitingSlot: undefined,
+        },
+        { ...nextFrame, lastTopicId: formatted.topicId || topKbHit.entry.id }
+      ),
+    };
+  }
+
   // Safe Intent Disambiguation for short/colloquial/area-only phrasing
   // (NEVER creates a fake booking or guesses missing prices/buses!)
   if (
@@ -1320,6 +1865,7 @@ export function processAssistantTurn(params: {
         bullets: disambig.bullets,
         clarifyingQuestion: disambig.clarifyingQuestion,
         groundedSourceNote: disambig.groundedSourceNote,
+        freshness: disambig.freshness || (context.isOnline ? 'sessionSummary' : 'liveUnavailable'),
         nextSlots: { ...nextSlots, awaitingSlot: undefined },
       };
     }
@@ -1337,6 +1883,7 @@ export function processAssistantTurn(params: {
     replyText: unknownReply.replyText,
     bullets: unknownReply.bullets,
     groundedSourceNote: unknownReply.groundedSourceNote,
+    freshness: unknownReply.freshness || (!context.isOnline ? 'liveUnavailable' : 'localCache'),
     nextSlots,
   };
 }

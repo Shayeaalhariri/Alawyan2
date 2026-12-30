@@ -1,19 +1,69 @@
-import type { ScopedAssistantContext } from './types';
+import type { DataFreshnessStatus, ScopedAssistantContext } from './types';
+
+export type { DataFreshnessStatus } from './types';
 
 export type AssistantAudience = 'guest' | 'passenger' | 'driver' | 'admin';
 
 export interface GuideTopicReply {
+  topicId?: string;
   title: string;
   replyText: string;
   bullets: string[];
   groundedSourceNote: string;
+  freshness?: DataFreshnessStatus;
   clarifyingQuestion?: string;
+}
+
+export function formatFreshnessBadgeAr(status: DataFreshnessStatus): {
+  label: string;
+  disclosure: string;
+} {
+  switch (status) {
+    case 'sessionSummary':
+      return {
+        label: 'ملخص جلسة محمّل',
+        disclosure: 'حالة البيانات: ملخص جلسة محمّل (ليست قراءة لحظية من الشارع أو الخادم).',
+      };
+    case 'liveUnavailable':
+      return {
+        label: 'قراءة لحظية غير متاحة',
+        disclosure: 'حالة البيانات: القراءة اللحظية غير متاحة حالياً ولا يتم التخمين.',
+      };
+    case 'localCache':
+    default:
+      return {
+        label: 'بيانات محلية محفوظة',
+        disclosure: 'حالة البيانات: بيانات محلية محفوظة داخل الجلسة/التطبيق.',
+      };
+  }
 }
 
 export interface QuickPromptChip {
   id: string;
   label: string;
   prompt: string;
+}
+
+export interface KnowledgeEntry {
+  id: string;
+  title: string;
+  roles: AssistantAudience[];
+  aliases: string[];
+  route: string;
+  requirements: string;
+  offlineBehavior: string;
+  confirmationRequired: boolean;
+  shortAnswer: string;
+  bullets?: string[];
+  followUpPrompts?: QuickPromptChip[];
+  clarifyingQuestion?: string;
+}
+
+export interface KnowledgeSearchResult {
+  entry: KnowledgeEntry;
+  score: number;
+  matchedAlias: string;
+  isAllowedForRole: boolean;
 }
 
 export interface AppModuleSpec {
@@ -39,6 +89,543 @@ export const OPERATIONAL_ADEN_AREAS: readonly string[] = [
   'المنصورة',
   'خور مكسر',
   'دار سعد',
+] as const;
+
+/**
+ * Structured Knowledge Base covering every module in «على وين».
+ * Zero references to restricted internal roles are included here.
+ */
+export const KNOWLEDGE_BASE_ENTRIES: readonly KnowledgeEntry[] = [
+  {
+    id: 'individual_booking',
+    title: 'الحجز الفردي والرحلات',
+    roles: ['guest', 'passenger', 'driver', 'admin'],
+    aliases: [
+      'الحجز الفردي',
+      'حجز فردي',
+      'كيف احجز',
+      'كيف اطلب مشوار',
+      'كيف احجز رحله',
+      'كيف احجز مشوار',
+      'طريقه الحجز',
+      'خطوات الحجز',
+      'شرح الحجز',
+      'كيف اسوي رحله',
+      'مشوار فردي',
+      'طلب مشوار خاص',
+      'احجز تاكسي',
+      'تاكسي خاص',
+    ],
+    route: 'خريطة عدن ← مشاويري',
+    requirements: 'تسجيل دخول كراكب، اتصال بالإنترنت، تحديد منطقتي الانطلاق والوجهة، وبطاقة تأكيد صريحة.',
+    offlineBehavior: 'يتطلب اتصالاً بالإنترنت لتجهيز بطاقة الحجز والتحقق من السائقين؛ يعرض الرحلات المحمّلة فقط دون اتصال.',
+    confirmationRequired: true,
+    shortAnswer:
+      'يتيح لك قسم «خريطة عدن» طلب مشوار فردي مباشر بين منطقتين، مع عرض السائق المعتمد والسعر قبل نقرة «تأكيد التنفيذ».',
+    bullets: [
+      'لتجهيز حجز من المساعد (للراكب): اكتب مثلاً «احجز لي من كريتر إلى المنصورة» أثناء الاتصال.',
+      'ذكر اسم منطقة فقط مثل «المعلا» لا ينشئ أي حجز تلقائي بل يعرض خيارات توضيح.',
+      'إلغاء الطلب المعلّق يتم أيضاً عبر بطاقة تأكيد صريحة أو من قسم «مشاويري».',
+    ],
+    followUpPrompts: [
+      { id: 'fu_fare', label: 'كم السعر؟', prompt: 'كم السعر؟' },
+      { id: 'fu_drivers', label: 'السائقون المتاحون', prompt: 'السائقون المتاحون الآن' },
+      { id: 'fu_confirm', label: 'بطاقات التأكيد', prompt: 'ما هي بطاقات التأكيد؟' },
+      { id: 'fu_buses', label: 'المقاعد المشتركة', prompt: 'كيف أحجز مقعد مشترك؟' },
+    ],
+    clarifyingQuestion: 'هل تريد تجهيز مشوار فردي أم معرفة التسعيرة أم مقارنة الباصات والمقاعد المشتركة؟',
+  },
+  {
+    id: 'shared_buses',
+    title: 'الباصات والمقاعد المشتركة',
+    roles: ['guest', 'passenger', 'driver', 'admin'],
+    aliases: [
+      'الباصات والمقاعد المشتركه',
+      'مقاعد مشتركه',
+      'المقاعد المشتركه',
+      'ما هي المقاعد المشتركه',
+      'ايش المقاعد المشتركه',
+      'كيف احجز مقعد',
+      'كيف احجز مقعد مشترك',
+      'شرح خطوط السير',
+      'خطوط السير',
+      'شرح المقاعد',
+      'شرح الباصات',
+      'وين خريطه الباصات',
+      'اين خريطه الباصات',
+      'خريطه الباصات',
+      'البحث بالكود او اللوحه',
+      'كود الباص',
+      'رقم اللوحه',
+    ],
+    route: 'خريطة الباصات',
+    requirements: 'استعراض متاح للجميع؛ حجز مقعد مشترك يتطلب حساب راكب، اتصالاً بالإنترنت، وبطاقة تأكيد صريحة.',
+    offlineBehavior: 'لا تتوفر قراءة لحظية لحالة الباصات أو المقاعد دون إنترنت؛ يُعرض فقط آخر ملخص محمّل في جلستك.',
+    confirmationRequired: true,
+    shortAnswer:
+      'من قسم «خريطة الباصات» يمكنك استعراض خطوط السير، البحث بالكود أو اللوحة، ومتابعة توفر المقاعد المشتركة وحجز أو إلغاء مقعد ببطاقة تأكيد.',
+    bullets: [
+      'نفرّق دائماً بين «باص / مقعد مشترك الآن» وبين «مشوار فردي» وبين «استفسار تعليمي».',
+      'وجود اسم منطقة لا يعني تأكيد توفر باص لحظي دون قراءة مباشرة من الخادم.',
+      'لحجز مقعد فعلي (للراكب): اكتب «احجز مقعد مشترك من [المنطقة] إلى [المنطقة]».',
+    ],
+    followUpPrompts: [
+      { id: 'fu_bus_tawahi', label: 'باص إلى التواهي؟', prompt: 'هل يوجد باص إلى التواهي الآن؟' },
+      { id: 'fu_ind_book', label: 'كيف أحجز فردياً؟', prompt: 'كيف أحجز مشوار فردي؟' },
+      { id: 'fu_maps', label: 'خريطة عدن', prompt: 'كيف أستخدم الخريطة؟' },
+      { id: 'fu_offline', label: 'العمل دون نت', prompt: 'كيف يعمل التطبيق بدون نت؟' },
+    ],
+  },
+  {
+    id: 'maps_availability',
+    title: 'الخرائط وتوفر السائقين',
+    roles: ['guest', 'passenger', 'driver', 'admin'],
+    aliases: [
+      'الخرائط وتوفر السائقين',
+      'خريطه عدن',
+      'كيف استخدم الخريطه',
+      'شرح الخريطه',
+      'وين الخريطه',
+      'اين الخريطه',
+      'كيف اعرف السائقين',
+      'تحديد الموقع',
+      'gps',
+      'المديريات',
+      'مناطق التغطيه',
+    ],
+    route: 'خريطة عدن / خريطة الباصات',
+    requirements: 'متاح لجميع الأدوار؛ تحديث مواقع السائقين الحية يتطلب اتصالاً بالإنترنت.',
+    offlineBehavior: 'دون إنترنت لا يتم تحديث مواقع GPS الحية أو أعداد السائقين اللحظية.',
+    confirmationRequired: false,
+    shortAnswer:
+      'من «خريطة عدن» تستعرض المديريات وموقعك عبر GPS وتختار الانطلاق والوجهة، ومن «خريطة الباصات» تتابع جاهزية السائقين المعتمدين كأعداد عامة دون بيانات شخصية.',
+    bullets: [
+      'المناطق المرجعية: البريقة، التواهي، الشيخ عثمان، العريش، المعلا، المنصورة، خور مكسر، دار سعد.',
+      'لحماية الخصوصية، لا يعرض المساعد أرقام هواتف أو بيانات شخصية خاصة لأي سائق.',
+    ],
+    followUpPrompts: [
+      { id: 'fu_areas', label: 'المناطق المتاحة', prompt: 'المناطق المتاحة' },
+      { id: 'fu_bus_map', label: 'خريطة الباصات', prompt: 'شرح الباصات والمقاعد المشتركة' },
+      { id: 'fu_fare', label: 'التسعيرة الرسمية', prompt: 'كم السعر؟' },
+    ],
+  },
+  {
+    id: 'driver_pricing',
+    title: 'التسعيرة المعتمدة وتسعيرة السائقين',
+    roles: ['guest', 'passenger', 'driver', 'admin'],
+    aliases: [
+      'تسعيره السائقين',
+      'التسعيره الرسميه',
+      'شرح التسعيره',
+      'كيف تتحدد الاسعار',
+      'نظام الاسعار',
+      'السعر الافتراضي للسائق',
+      'تعديل سعر السائق',
+      'ضبط التسعيره',
+      'قواعد التسعيره',
+    ],
+    route: 'المساعد / مشاويري (للسائق)',
+    requirements: 'للراكب والزائر: عرض الأسعار المنشورة فقط. للسائق: تعديل السعر الافتراضي عبر بطاقة تأكيد صريحة.',
+    offlineBehavior: 'عند انقطاع الإنترنت لا تُخمن أي تسعيرة؛ يُعرض فقط ما هو محمّل في جلستك إن وجد.',
+    confirmationRequired: true,
+    shortAnswer:
+      'تُحسب الأسعار الرسمية وفق المسار ونوع المركبة في قواعد التسعيرة المنشورة، ويستطيع السائق ضبط سعره الافتراضي من حسابه بعد بطاقة تأكيد صريحة.',
+    bullets: [
+      'للاستعلام عن سعر مسار (راكب): اكتب «كم السعر من [المنطقة] إلى [المنطقة]؟».',
+      'لن يختلق المساعد أي سعر إذا كانت قاعدة المسار غير منشورة أو غير محمّلة.',
+      'لتعديل تسعيرتك (سائق): اكتب مثلاً «عدّل سعري إلى 2000» لتجهيز بطاقة تأكيد.',
+    ],
+    followUpPrompts: [
+      { id: 'fu_fare_ask', label: 'كم السعر؟', prompt: 'كم السعر؟' },
+      { id: 'fu_ind_book', label: 'الحجز الفردي', prompt: 'كيف أحجز مشوار فردي؟' },
+      { id: 'fu_confirm', label: 'بطاقات التأكيد', prompt: 'ما هي بطاقات التأكيد؟' },
+    ],
+  },
+  {
+    id: 'chats',
+    title: 'المحادثات داخل التطبيق',
+    roles: ['guest', 'passenger', 'driver', 'admin'],
+    aliases: [
+      'المحادثات',
+      'الشات',
+      'الدردشه',
+      'كيف اتواصل مع السائق',
+      'كيف اتواصل مع الراكب',
+      'وين المحادثات',
+      'اين المحادثات',
+      'رسائل صوتيه في الشات',
+      'المحادثات الفوريه',
+      'شرح المحادثات',
+      'تواصل داخل التطبيق',
+    ],
+    route: 'المحادثات',
+    requirements: 'تسجيل دخول (أطراف الرحلة فقط: راكب / سائق) واتصال بالإنترنت لتسليم الرسائل الجديدة.',
+    offlineBehavior: 'تُقرأ آخر الرسائل المحمّلة محلياً فقط، ويتطلب إرسال رسائل جديدة عودة الاتصال.',
+    confirmationRequired: false,
+    shortAnswer:
+      'يتيح قسم «المحادثات» تواصلاً مباشراً وخاصاً بين الراكب والسائق بالرسائل النصية والصوتية والصور وإيصالات القراءة.',
+    bullets: [
+      'المحادثات معزولة لأطراف الرحلة فقط ولا تُكشف للآخرين.',
+      'للزائر: سجّل دخولك أولاً للوصول إلى المحادثات الخاصة برحلاتك.',
+    ],
+    followUpPrompts: [
+      { id: 'fu_notif', label: 'الإشعارات', prompt: 'أين أجد الإشعارات؟' },
+      { id: 'fu_complaints', label: 'الشكاوى والبلاغات', prompt: 'كيف أرفع شكوى؟' },
+      { id: 'fu_offline', label: 'دون إنترنت', prompt: 'كيف يعمل التطبيق بدون نت؟' },
+    ],
+  },
+  {
+    id: 'notifications',
+    title: 'الإشعارات والتنبيهات',
+    roles: ['guest', 'passenger', 'driver', 'admin'],
+    aliases: [
+      'الاشعارات',
+      'التنبيهات',
+      'كيف اعرف الاشعارات',
+      'وين الاشعارات',
+      'اين الاشعارات',
+      'مركز الاشعارات',
+      'شرح التنبيهات',
+      'تعليم كمقروء',
+    ],
+    route: 'الإشعارات',
+    requirements: 'تسجيل دخول (راكب / سائق / إدارة مصرّح بها) واتصال بالإنترنت لتحديث حالة القراءة.',
+    offlineBehavior: 'تظهر التنبيهات المحمّلة مسبقاً فقط؛ تعليمها كمقروءة يتطلب إنترنت وبطاقة تأكيد.',
+    confirmationRequired: true,
+    shortAnswer:
+      'تجد تنبيهات المشاوير والجدولة والتحديثات داخل قسم «الإشعارات»، ويمكنك تعليمها كمقروءة من المساعد عبر بطاقة تأكيد صريحة.',
+    bullets: [
+      'اكتب «علّم الإشعارات كمقروءة» لتجهيز بطاقة التأكيد قبل تنفيذ أي تغيير.',
+      'الإشعارات معزولة لكل حساب ولا تظهر للمستخدمين الآخرين.',
+    ],
+    followUpPrompts: [
+      { id: 'fu_chats', label: 'المحادثات', prompt: 'شرح المحادثات' },
+      { id: 'fu_sched', label: 'المشاوير المجدولة', prompt: 'شرح المشاوير المجدولة' },
+      { id: 'fu_confirm', label: 'بطاقات التأكيد', prompt: 'ما هي بطاقات التأكيد؟' },
+    ],
+  },
+  {
+    id: 'complaints',
+    title: 'الشكاوى والبلاغات',
+    roles: ['guest', 'passenger', 'driver', 'admin'],
+    aliases: [
+      'الشكاوي',
+      'البلاغات',
+      'الشكاوي والبلاغات',
+      'كيف اشتكي',
+      'وين الشكاوي',
+      'اين الشكاوي',
+      'تقديم بلاغ',
+      'رفع شكوي',
+      'كيف ارفع شكوي',
+      'شرح الشكاوي',
+      'شكوي على سائق',
+      'شكوي على التسعيره',
+    ],
+    route: 'الشكاوى والبلاغات',
+    requirements: 'تسجيل دخول (راكب / سائق / إدارة مصرّح بها ضمن النطاق المسموح) واتصال بالإنترنت لإرسال البلاغ.',
+    offlineBehavior: 'إرسال شكوى جديدة يتطلب اتصالاً بالإنترنت؛ لا يتم إرسال أو افتراض أي بلاغ دون إنترنت.',
+    confirmationRequired: true,
+    shortAnswer:
+      'يمكنك تقديم ومتابعة البلاغات حول المشاوير أو التسعيرة أو الخدمة عبر قسم «الشكاوى والبلاغات»، وإرسال أي بلاغ من المساعد يتم بعد بطاقة تأكيد صريحة.',
+    bullets: [
+      'للزائر: سجّل دخولك أولاً لتقديم شكوى أو متابعة حالتها.',
+      'للحفاظ على الأمان، يراجع المساعد العنوان والتفاصيل داخل بطاقة تأكيد قبل الإرسال.',
+    ],
+    followUpPrompts: [
+      { id: 'fu_confirm', label: 'بطاقات التأكيد', prompt: 'ما هي بطاقات التأكيد؟' },
+      { id: 'fu_chats', label: 'المحادثات', prompt: 'شرح المحادثات' },
+      { id: 'fu_help', label: 'ماذا تعرف؟', prompt: 'ماذا تعرف وما صلاحياتي؟' },
+    ],
+  },
+  {
+    id: 'scheduled_trips',
+    title: 'المشاوير المجدولة',
+    roles: ['guest', 'passenger', 'driver', 'admin'],
+    aliases: [
+      'المشاوير المجدوله',
+      'رحلات مجدوله',
+      'جدوله رحله',
+      'كيف اجدول',
+      'كيف اجدول مشوار',
+      'شرح الجدوله',
+      'حجز مسبق',
+      'موعد رحله',
+      'تذكير بالمشوار',
+    ],
+    route: 'المشاوير المجدولة',
+    requirements: 'تسجيل دخول (راكب / سائق) واتصال بالإنترنت عند إنشاء أو تعديل موعد مجدول.',
+    offlineBehavior: 'تُعرض المواعيد المحمّلة مسبقاً فقط؛ إنشاء أو تعديل الجدولة يتطلب اتصالاً بالإنترنت.',
+    confirmationRequired: true,
+    shortAnswer:
+      'ينظّم قسم «المشاوير المجدولة» رحلاتك المستقبلية مع تذكير تلقائي وتحويل الموعد إلى مشوار نشط عند حلوله.',
+    bullets: [
+      'مناسب للرحلات اليومية المتكررة أو الحجز المسبق قبل وقت الانطلاق.',
+      'أي إنشاء أو إلغاء لموعد مجدول يتطلب تأكيداً صريحاً.',
+    ],
+    followUpPrompts: [
+      { id: 'fu_ind', label: 'الحجز الفردي', prompt: 'كيف أحجز مشوار فردي؟' },
+      { id: 'fu_notif', label: 'الإشعارات', prompt: 'أين أجد الإشعارات؟' },
+      { id: 'fu_offline', label: 'دون إنترنت', prompt: 'كيف يعمل التطبيق بدون نت؟' },
+    ],
+  },
+  {
+    id: 'driver_apply',
+    title: 'التقديم كسائق وشروط التوثيق',
+    roles: ['guest', 'passenger', 'driver', 'admin'],
+    aliases: [
+      'تقديم كسائق',
+      'التقديم كسائق',
+      'انضمام كسائق',
+      'كيف اقدم كسائق',
+      'كيف اسجل كسائق',
+      'كيف اصير سائق',
+      'اريد اشتغل سائق',
+      'العمل كسائق',
+      'تسجيل سائق جديد',
+      'شروط السائق',
+      'شروط التقديم كسائق',
+      'شروط الانضمام كسائق',
+      'شروط التوثيق',
+      'طلب سائق',
+      'اعتماد سائق',
+    ],
+    route: 'الملف الشخصي / صفحة التقديم كسائق',
+    requirements:
+      'حساب مسجّل، اتصال بالإنترنت، تعبئة بيانات السائق والمركبة ورفع المستندات المطلوبة للمراجعة اليدوية.',
+    offlineBehavior:
+      'لا يمكن إرسال طلب التقديم أو رفع المستندات دون إنترنت؛ يتطلب اتصالاً بالإنترنت لاستكمال التوثيق.',
+    confirmationRequired: false,
+    shortAnswer:
+      'يمكنك التقديم للعمل كسائق من داخل التطبيق عبر صفحة «التقديم كسائق» / «الملف الشخصي». تُراجع الطلبات والمستندات يدوياً من الجهة المختصة، ولا يعتمد المساعد أي حساب تلقائياً.',
+    bullets: [
+      'الخطوات الأساسية: إنشاء حساب وتسجيل الدخول ← فتح التقديم كسائق ← إدخال بياناتك وبيانات المركبة والمنطقة ← إرفاق المستندات ← انتظار نتيجة المراجعة.',
+      'الشروط العامة: بيانات صحيحة ومطابقة للمستندات، مركبة صالحة للعمل في عدن، وتحديد نوع المركبة (تاكسي / ميكروباص / كوستر / فان) ونطاق التغطية.',
+      'بعد الاعتماد: تظهر لك لوحة السائق لضبط حالة التوفر والتسعيرة واستقبال طلبات الركاب والمقاعد المشتركة.',
+    ],
+    followUpPrompts: [
+      { id: 'fu_drv_cond', label: 'شروط السائق', prompt: 'شروط السائق' },
+      { id: 'fu_drv_status', label: 'حالة التوثيق', prompt: 'حالة التوثيق' },
+      { id: 'fu_drv_docs', label: 'المستندات المطلوبة', prompt: 'المستندات المطلوبة' },
+      { id: 'fu_offline', label: 'العمل دون إنترنت', prompt: 'كيف يعمل التطبيق بدون نت؟' },
+    ],
+    clarifyingQuestion: 'هل تريد معرفة «المستندات المطلوبة» أم متابعة «حالة التوثيق» أم «تسعيرة السائقين»؟',
+  },
+  {
+    id: 'driver_verification_docs',
+    title: 'المستندات المطلوبة للتقديم كسائق',
+    roles: ['guest', 'passenger', 'driver', 'admin'],
+    aliases: [
+      'المستندات المطلوبه',
+      'الاوراق المطلوبه',
+      'الوثائق المطلوبه',
+      'اوراق السائق',
+      'مستندات السائق',
+      'مستندات التوثيق',
+      'ايش الاوراق المطلوبه',
+      'وش المستندات',
+      'رفع المستندات',
+      'صوره الهويه للسائق',
+      'رخصه القياده',
+    ],
+    route: 'الملف الشخصي / صفحة التقديم كسائق',
+    requirements: 'صور واضحة ومقروءة للمستندات المطلوبة داخل نموذج التقديم، واتصال بالإنترنت أثناء الرفع.',
+    offlineBehavior: 'رفع المستندات يتطلب اتصالاً مستقراً بالإنترنت؛ لا يتم حفظ أو إرسال ملفات التوثيق دون اتصال.',
+    confirmationRequired: false,
+    shortAnswer:
+      'يتطلب التقديم كسائق إرفاق مستندات إثبات الهوية ورخصة القيادة وبيانات وصور المركبة/اللوحة بشكل واضح ومطابق لبيانات النموذج.',
+    bullets: [
+      'تأكد من وضوح الصور وإظهار البيانات كاملة دون قصّ لتفادي تأخر أو إعادة المراجعة.',
+      'تُحفظ ملفات التحقق بخصوصية تامة ولا يعرضها المساعد لأي مستخدم أو دور آخر.',
+      'لإرسال الطلب أو استبدال مستند ناقص، افتح «الملف الشخصي» / «التقديم كسائق» أثناء الاتصال.',
+    ],
+    followUpPrompts: [
+      { id: 'fu_drv_apply', label: 'تقديم كسائق', prompt: 'تقديم كسائق' },
+      { id: 'fu_drv_cond', label: 'شروط السائق', prompt: 'شروط السائق' },
+      { id: 'fu_drv_status', label: 'حالة التوثيق', prompt: 'حالة التوثيق' },
+      { id: 'fu_offline', label: 'العمل دون إنترنت', prompt: 'كيف يعمل التطبيق بدون نت؟' },
+    ],
+  },
+  {
+    id: 'driver_verification_status',
+    title: 'حالة التوثيق وحالات الحساب',
+    roles: ['guest', 'passenger', 'driver', 'admin'],
+    aliases: [
+      'حاله التوثيق',
+      'حالة توثيقي',
+      'توثيق الحساب',
+      'موثق',
+      'حاله الحساب',
+      'حالة حسابي',
+      'اعتماد الحساب',
+      'مراجعه الحساب',
+      'متى يتم قبول الطلب',
+      'طلبي قيد المراجعه',
+      'الملف الشخصي',
+      'ملفي الشخصي',
+      'تغيير الاسم',
+      'تعديل بياناتي',
+    ],
+    route: 'الملف الشخصي',
+    requirements: 'تسجيل دخول واتصال بالإنترنت لعرض آخر حالة اعتماد أو حفظ تحديثات الملف الشخصي.',
+    offlineBehavior: 'قد تعرض الجلسة آخر حالة محمّلة فقط دون اتصال؛ التحقق من التحديث الجديد يتطلب إنترنت.',
+    confirmationRequired: false,
+    shortAnswer:
+      'يمكنك متابعة بيانات حسابك وحالة التوثيق أو الاعتماد مباشرة من قسم «الملف الشخصي». المراجعة تتم يدوياً من الجهة المختصة، ولا يعدّل المساعد حالة الاعتماد تلقائياً.',
+    bullets: [
+      'حالات التقديم المعتادة: قيد المراجعة، معتمد (يتيح استقبال الطلبات للسائق)، أو يحتاج استكمال بيانات/إعادة رفع.',
+      'إذا كنت زائراً: سجّل دخولك أولاً لتصفح «الملف الشخصي» أو التقديم كسائق.',
+      'لأي استفسار عن سبب تأخر المراجعة يمكنك رفع بلاغ عبر «الشكاوى والبلاغات».',
+    ],
+    followUpPrompts: [
+      { id: 'fu_drv_apply', label: 'تقديم كسائق', prompt: 'تقديم كسائق' },
+      { id: 'fu_drv_cond', label: 'شروط السائق', prompt: 'شروط السائق' },
+      { id: 'fu_drv_docs', label: 'المستندات المطلوبة', prompt: 'المستندات المطلوبة' },
+      { id: 'fu_complaints', label: 'الشكاوى والبلاغات', prompt: 'كيف أرفع شكوى؟' },
+    ],
+  },
+  {
+    id: 'offline_first',
+    title: 'العمل دون إنترنت (Offline-First / IndexedDB)',
+    roles: ['guest', 'passenger', 'driver', 'admin'],
+    aliases: [
+      'العمل دون انترنت',
+      'كيف يعمل التطبيق بدون نت',
+      'كيف يعمل بدون نت',
+      'بدون نت',
+      'دون نت',
+      'بلا نت',
+      'ما في نت',
+      'مفيش نت',
+      'اوفلاين',
+      'دون انترنت',
+      'بدون انترنت',
+      'انقطاع الانترنت',
+      'انقطع النت',
+      'النت ضعيف',
+      'indexeddb',
+      'تخزين محلي',
+      'المزامنه',
+      'مزامنه',
+      'الوضع المحلي',
+      'الوضع البديل',
+      'cloudflare',
+    ],
+    route: 'تلقائي داخل التطبيق',
+    requirements: 'متاح تلقائياً لجميع الأدوار دون إعداد إضافي.',
+    offlineBehavior: 'يحفظ البيانات المسموحة المحمّلة مسبقاً محلياً عبر IndexedDB وجلسة المتصفح المعزولة للعرض فقط عند الانقطاع.',
+    confirmationRequired: false,
+    shortAnswer:
+      'يعمل «على وين» بمنهجية Offline-First: يحفظ البيانات المسموحة المحمّلة مسبقاً محلياً عبر IndexedDB لتصفّحها عند انقطاع الإنترنت، بينما تتطلب أي قراءة لحظية أو عملية تعديل عودة الاتصال.',
+    bullets: [
+      'ما يعمل دون إنترنت: تصفّح البيانات المحمّلة مسبقاً، الإرشادات، والشرح المحلي دون تخمين أي معلومة مفقودة.',
+      'ما يتطلب إنترنت: الحجز الفردي، المقاعد المشتركة، تحديث توفر السائق أو تسعيرته، المحادثات، الشكاوى، رفع مستندات التوثيق، والقراءة اللحظية.',
+      'على استضافة الويب الساكنة: الكتابة والإملاء الصوتي (إن دعمه المتصفح) والأدوات المحلية هي المسار الأساسي دون وعود ببث صوتي مباشر.',
+    ],
+    followUpPrompts: [
+      { id: 'fu_confirm', label: 'بطاقات التأكيد', prompt: 'ما هي بطاقات التأكيد؟' },
+      { id: 'fu_clear', label: 'مسح السجل المحلي', prompt: 'مسح السجل المحلي' },
+      { id: 'fu_help', label: 'ماذا تعرف؟', prompt: 'ماذا تعرف وما صلاحياتي؟' },
+    ],
+  },
+  {
+    id: 'confirmations',
+    title: 'بطاقات التأكيد وضوابط الأمان',
+    roles: ['guest', 'passenger', 'driver', 'admin'],
+    aliases: [
+      'بطاقات التاكيد',
+      'بطاقه تاكيد',
+      'تاكيد التنفيذ',
+      'امان المساعد',
+      'خصوصيه المساعد',
+      'هل تنفذ تلقائي',
+      'ينفذ لحاله',
+      'كيف يضمن المساعد الامان',
+      'بوابه التاكيد',
+    ],
+    route: 'نافذة المساعد',
+    requirements: 'مفعّلة تلقائياً في جميع الأوضاع (المباشر والبديل) ولجميع الأدوار.',
+    offlineBehavior: 'لا تُجهّز بطاقات تنفيذ غير قابلة للتنفيذ دون اتصال؛ تظهر رسالة واضحة بتعذّر التنفيذ.',
+    confirmationRequired: true,
+    shortAnswer:
+      'لا ينفّذ مساعد «على وين» أي حجز أو إلغاء أو تعديل سعر/توفر أو إرسال شكوى أو تعليم إشعارات تلقائياً؛ كل عملية تعديلية تعرض بطاقة تأكيد بتفاصيلها الدقيقة مع زري «تأكيد التنفيذ» و«إلغاء».',
+    bullets: [
+      'بعد نقرة «تأكيد التنفيذ» ينتظر المساعد رد الخادم الفعلي ولا يعلن النجاح قبل تأكيده.',
+      'تُرفض أي بطاقات قديمة أو غير مدعومة برسالة صريحة دون إجراءات وهمية.',
+      'تحترم جميع البطاقات صلاحيات دورك الحالي (زائر / راكب / سائق / إدارة مصرّح بها).',
+    ],
+    followUpPrompts: [
+      { id: 'fu_clear', label: 'مسح السجل المحلي', prompt: 'مسح السجل المحلي' },
+      { id: 'fu_offline', label: 'العمل دون نت', prompt: 'كيف يعمل التطبيق بدون نت؟' },
+      { id: 'fu_help', label: 'صلاحياتي', prompt: 'ما صلاحياتي؟' },
+    ],
+  },
+  {
+    id: 'clear_history',
+    title: 'مسح السجل المحلي للمساعد',
+    roles: ['guest', 'passenger', 'driver', 'admin'],
+    aliases: [
+      'مسح السجل',
+      'مسح السجل المحلي',
+      'حذف السجل',
+      'مسح المحادثه',
+      'حذف المحادثه',
+      'تفريغ المحادثه',
+      'اعاده تعيين الشات',
+      'تصفير المساعد',
+    ],
+    route: 'نافذة المساعد (أيقونة سلة المهملات أعلى الشريط)',
+    requirements: 'متاح لجميع الأدوار دون إنترنت، ويتطلب تأكيداً داخل الشريط العلوي.',
+    offlineBehavior: 'يعمل بالكامل محلياً داخل الجلسة الحالية دون الحاجة للاتصال بالإنترنت.',
+    confirmationRequired: true,
+    shortAnswer:
+      'يمكنك مسح سجل رسائل المساعد من أيقونة سلة المهملات أعلى النافذة ثم الضغط على «مسح». المسح يؤثر على جلسة المساعد المحلية فقط ولا يمسّ حسابك أو رحلاتك أو محادثاتك مع السائقين.',
+    bullets: [
+      'سجل المساعد معزول لكل مستخدم داخل sessionStorage الآمن.',
+      'تظهر رسالة تأكيد مباشرة مع خيار «إلغاء» لتجنب المسح غير المقصود.',
+    ],
+    followUpPrompts: [
+      { id: 'fu_confirm', label: 'بطاقات التأكيد', prompt: 'ما هي بطاقات التأكيد؟' },
+      { id: 'fu_offline', label: 'العمل دون نت', prompt: 'كيف يعمل التطبيق بدون نت؟' },
+      { id: 'fu_help', label: 'ماذا تعرف؟', prompt: 'ماذا تعرف؟' },
+    ],
+  },
+  {
+    id: 'capabilities_overview',
+    title: 'ماذا تعرف وما صلاحياتي في «على وين»',
+    roles: ['guest', 'passenger', 'driver', 'admin'],
+    aliases: [
+      'ماذا تعرف',
+      'ما تعرف',
+      'ايش تعرف',
+      'وش تعرف',
+      'ما صلاحياتي',
+      'ايش صلاحياتي',
+      'وش صلاحياتي',
+      'صلاحياتي',
+      'حدود صلاحياتي',
+      'اشرح البرنامج',
+      'اشرح التطبيق',
+      'ماذا تستطيع',
+      'وش تقدر',
+      'ايش تقدر',
+      'دليل البرنامج',
+      'مزايا التطبيق',
+      'مزايا البرنامج',
+      'الخدمات المتاحه',
+      'اوامر المساعد',
+      'الاوامر',
+      'مساعده',
+      'من انت',
+      'مين انت',
+    ],
+    route: 'نافذة المساعد',
+    requirements: 'متاح لجميع الأدوار؛ تُخصّص القائمة تلقائياً بحسب صلاحية جلستك الفعلية.',
+    offlineBehavior: 'متاح بالكامل محلياً دون إنترنت.',
+    confirmationRequired: false,
+    shortAnswer:
+      'أشرح لك كل وحدات برنامج «على وين» وحدود صلاحيات دورك الحالي دون تخمين أو تنفيذ غير مؤكد.',
+  },
 ] as const;
 
 export const APP_MODULE_CATALOG: readonly AppModuleSpec[] = [
@@ -115,6 +702,15 @@ export const APP_MODULE_CATALOG: readonly AppModuleSpec[] = [
     summary: 'تنظيم رحلات مستقبلية مع تذكير تلقائي وتحويلها إلى مشوار نشط عند موعدها.',
   },
   {
+    id: 'driver_apply',
+    name: 'التقديم كسائق وشروط التوثيق',
+    pathInApp: 'الملف الشخصي / صفحة التقديم كسائق',
+    allowedRolesLabel: 'زائر (شرح) / راكب (التقديم) / سائق (متابعة التوثيق)',
+    requiresOnline: true,
+    requiresConfirmation: false,
+    summary: 'تقديم طلب الانضمام كسائق مع المستندات المطلوبة ومتابعة حالة المراجعة اليدوية.',
+  },
+  {
     id: 'offline_first',
     name: 'العمل دون إنترنت (Offline-First / IndexedDB)',
     pathInApp: 'تلقائي داخل التطبيق',
@@ -122,15 +718,6 @@ export const APP_MODULE_CATALOG: readonly AppModuleSpec[] = [
     requiresOnline: false,
     requiresConfirmation: false,
     summary: 'تُحفظ البيانات المسموحة المحمّلة مسبقاً محلياً للعرض عند الانقطاع؛ أما التعديلات فتحتاج اتصالاً.',
-  },
-  {
-    id: 'verification',
-    name: 'التوثيق وحالات الحساب',
-    pathInApp: 'الملف الشخصي',
-    allowedRolesLabel: 'جميع المستخدمين المسجّلين',
-    requiresOnline: true,
-    requiresConfirmation: false,
-    summary: 'تحديث بياناتك ومتابعة حالة اعتماد حسابك أو التقديم كسائق (تتم المراجعة يدوياً من الجهة المختصة).',
   },
   {
     id: 'confirmations_history',
@@ -158,14 +745,456 @@ export function buildAudienceLabelAr(context: ScopedAssistantContext): string {
   return 'الراكب';
 }
 
-export function getQuickPromptsForContext(context: ScopedAssistantContext): QuickPromptChip[] {
+/**
+ * Default Arabic & Yemeni/Adeni normalizer used when callers omit a custom normalizer.
+ * Keeps `knowledgeBase.ts` standalone and directly testable in Node.
+ */
+function defaultNormalizeForSearch(raw: string): string {
+  if (!raw) return '';
+  let text = raw.trim().toLowerCase();
+  text = text.replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660));
+  text = text.replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0));
+  text = text.replace(/[\u064B-\u065F\u0670\u0640]/g, '');
+  text = text
+    .replace(/[أإآٱ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/ؤ/g, 'و')
+    .replace(/ئ/g, 'ي');
+  text = text.replace(/[^\p{L}\p{N}\s-]/gu, ' ');
+  text = text
+    .replace(/\bفاصات\b/g, 'باصات')
+    .replace(/\bفاص\b/g, 'باص')
+    .replace(/\bدحين\b/g, 'الان')
+    .replace(/\bذحين\b/g, 'الان')
+    .replace(/\bهالحين\b/g, 'الان')
+    .replace(/\bفين\b/g, 'وين')
+    .replace(/\bابغا\b|\bابغي\b|\bابغى\b|\bاشتي\b|\bشتي\b|\bداير\b|\bعايز\b/g, 'اريد')
+    .replace(/\bبكم\b/g, 'كم سعر')
+    .replace(/\bتوصيله\b/g, 'مشوار')
+    .replace(/\bبدون نت\b|\bدون نت\b|\bبلا نت\b|\bما في نت\b|\bمفيش نت\b/g, 'بدون انترنت');
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Phonetic / STT-tolerant Arabic normalization used as a fuzzy layer before scoring.
+ * Collapses common dictation confusions (ة/ه، أإآ/ا، ى/ي، ذ/ز/ض/ظ، ط/ت، ص/س، ق/ك، double letters).
+ */
+export function phoneticNormalizeArabic(raw: string): string {
+  const base = defaultNormalizeForSearch(raw);
+  if (!base) return '';
+  return base
+    .replace(/ء/g, '')
+    .replace(/[ذظض]/g, 'ز')
+    .replace(/ث/g, 'ت')
+    .replace(/ص/g, 'س')
+    .replace(/ط/g, 'ت')
+    .replace(/غ/g, 'ق')
+    .replace(/([ابتجحخدذرزسشصضطظعغفقكلمنهوي])\1+/g, '$1')
+    .replace(/\bبص\b/g, 'باص')
+    .replace(/\bسايق\b/g, 'سائق')
+    .replace(/\bتوسيق\b/g, 'توثيق')
+    .replace(/\bاوفلين\b/g, 'اوفلاين')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function boundedLevenshtein(a: string, b: string, maxDist: number): number {
+  if (a === b) return 0;
+  if (Math.abs(a.length - b.length) > maxDist) return maxDist + 1;
+  const rows = a.length + 1;
+  const cols = b.length + 1;
+  const prev = new Array<number>(cols);
+  const curr = new Array<number>(cols);
+  for (let j = 0; j < cols; j += 1) prev[j] = j;
+  for (let i = 1; i < rows; i += 1) {
+    curr[0] = i;
+    let rowMin = curr[0];
+    for (let j = 1; j < cols; j += 1) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+      if (curr[j] < rowMin) rowMin = curr[j];
+    }
+    if (rowMin > maxDist) return maxDist + 1;
+    for (let j = 0; j < cols; j += 1) prev[j] = curr[j];
+  }
+  return prev[cols - 1];
+}
+
+const COLLOQUIAL_TOKEN_EXPANSIONS: Record<string, string[]> = {
+  فاص: ['باص'],
+  باص: ['باصات', 'خط', 'مقعد', 'مشترك'],
+  خط: ['باص', 'سير', 'مشترك'],
+  مشوار: ['توصيله', 'رحله', 'حجز'],
+  توصيله: ['مشوار', 'رحله', 'حجز'],
+  كم: ['سعر', 'تسعيره'],
+  وين: ['فين', 'خريطه'],
+  فين: ['وين', 'خريطه'],
+  متاح: ['موجود', 'توفر'],
+  الان: ['دحين', 'ذحين'],
+  اريد: ['ابغي', 'اشتي'],
+  اوراق: ['مستندات', 'وثائق'],
+  وثائق: ['مستندات', 'اوراق'],
+  توثيق: ['اعتماد', 'حاله', 'سائق'],
+  انضمام: ['تقديم', 'سائق'],
+  سائق: ['كابتن'],
+  اوفلاين: ['انترنت', 'محلي'],
+  انترنت: ['نت', 'اوفلاين', 'محلي'],
+  نت: ['انترنت', 'اوفلاين', 'محلي'],
+  صلاحياتي: ['تعرف', 'برنامج', 'مساعده'],
+  تعرف: ['صلاحياتي', 'برنامج', 'مساعده'],
+};
+
+const ARABIC_STOPWORDS = new Set([
+  'في',
+  'من',
+  'الي',
+  'عن',
+  'على',
+  'هل',
+  'ما',
+  'هي',
+  'هو',
+  'هذا',
+  'هذه',
+  'التي',
+  'الذي',
+  'مع',
+  'ان',
+  'او',
+  'كيف',
+  'ايش',
+  'وش',
+  'لي',
+  'انا',
+  'كان',
+  'قبل',
+  'بعد',
+  'التطبيق',
+  'البرنامج',
+]);
+
+function stripDefiniteArticle(token: string): string {
+  return token.length > 4 && token.startsWith('ال') ? token.slice(2) : token;
+}
+
+function expandQueryTokens(tokens: string[]): Set<string> {
+  const expanded = new Set<string>();
+  for (const raw of tokens) {
+    if (!raw || raw.length < 2) continue;
+    expanded.add(raw);
+    const stripped = stripDefiniteArticle(raw);
+    if (stripped.length >= 2) expanded.add(stripped);
+    const synList =
+      COLLOQUIAL_TOKEN_EXPANSIONS[raw] || COLLOQUIAL_TOKEN_EXPANSIONS[stripped] || [];
+    for (const syn of synList) {
+      expanded.add(syn);
+      expanded.add(stripDefiniteArticle(syn));
+    }
+  }
+  return expanded;
+}
+
+/**
+ * Searches the structured knowledge base using Arabic + Yemeni/Adeni normalization,
+ * phonetic/STT fuzzy matching, synonym expansion, and weighted scoring.
+ */
+export function searchKnowledgeBase(
+  query: string,
+  role: AssistantAudience,
+  normalizeFn: (raw: string) => string = defaultNormalizeForSearch
+): KnowledgeSearchResult[] {
+  const normQuery = normalizeFn(query);
+  if (!normQuery || normQuery.length < 2) return [];
+  const fuzzyQuery = phoneticNormalizeArabic(normQuery);
+
+  const queryTokens = normQuery
+    .split(/\s+/)
+    .filter((t) => t.length >= 2 && !ARABIC_STOPWORDS.has(t));
+  const fuzzyQueryTokens = fuzzyQuery
+    .split(/\s+/)
+    .filter((t) => t.length >= 2 && !ARABIC_STOPWORDS.has(t));
+  const expandedTokens = expandQueryTokens(queryTokens);
+
+  const results: KnowledgeSearchResult[] = [];
+
+  for (const entry of KNOWLEDGE_BASE_ENTRIES) {
+    let score = 0;
+    let matchedAlias = '';
+    const normTitle = normalizeFn(entry.title);
+    const fuzzyTitle = phoneticNormalizeArabic(entry.title);
+
+    // 1. Exact title or alias match (highest confidence)
+    if (normQuery === normTitle) {
+      score = Math.max(score, 120);
+      matchedAlias = entry.title;
+    } else if (fuzzyQuery === fuzzyTitle) {
+      score = Math.max(score, 108);
+      matchedAlias = entry.title;
+    }
+
+    for (const alias of entry.aliases) {
+      const normAlias = normalizeFn(alias);
+      const fuzzyAlias = phoneticNormalizeArabic(alias);
+      if (!normAlias) continue;
+      if (normQuery === normAlias) {
+        if (110 > score) {
+          score = 110;
+          matchedAlias = alias;
+        }
+      } else if (fuzzyQuery === fuzzyAlias) {
+        if (100 > score) {
+          score = 100;
+          matchedAlias = alias;
+        }
+      } else if (normQuery.includes(normAlias) && normAlias.length >= 4) {
+        const phraseScore = 62 + Math.min(28, normAlias.length * 1.4);
+        if (phraseScore > score) {
+          score = phraseScore;
+          matchedAlias = alias;
+        }
+      } else if (fuzzyQuery.includes(fuzzyAlias) && fuzzyAlias.length >= 4) {
+        const fuzzyPhraseScore = 58 + Math.min(24, fuzzyAlias.length * 1.2);
+        if (fuzzyPhraseScore > score) {
+          score = fuzzyPhraseScore;
+          matchedAlias = alias;
+        }
+      } else if (normAlias.includes(normQuery) && normQuery.length >= 5) {
+        const subScore = 48 + Math.min(20, normQuery.length * 1.2);
+        if (subScore > score) {
+          score = subScore;
+          matchedAlias = alias;
+        }
+      }
+    }
+
+    // 2. Weighted token overlap (with Yemeni/Adeni synonyms & phonetic fuzzy fallback)
+    if (expandedTokens.size > 0 || fuzzyQueryTokens.length > 0) {
+      const entryTokens = new Set<string>();
+      const fuzzyEntryTokens = new Set<string>();
+      for (const piece of [entry.title, ...entry.aliases]) {
+        for (const t of normalizeFn(piece).split(/\s+/)) {
+          if (t.length >= 2 && !ARABIC_STOPWORDS.has(t)) {
+            entryTokens.add(t);
+            entryTokens.add(stripDefiniteArticle(t));
+          }
+        }
+        for (const ft of phoneticNormalizeArabic(piece).split(/\s+/)) {
+          if (ft.length >= 2 && !ARABIC_STOPWORDS.has(ft)) {
+            fuzzyEntryTokens.add(ft);
+            fuzzyEntryTokens.add(stripDefiniteArticle(ft));
+          }
+        }
+      }
+
+      let overlap = 0;
+      let exactCoreOverlap = 0;
+      for (const qt of queryTokens) {
+        const qtStripped = stripDefiniteArticle(qt);
+        if (entryTokens.has(qt) || entryTokens.has(qtStripped)) {
+          overlap += 1;
+          exactCoreOverlap += 1;
+        } else {
+          const syns =
+            COLLOQUIAL_TOKEN_EXPANSIONS[qt] || COLLOQUIAL_TOKEN_EXPANSIONS[qtStripped] || [];
+          if (syns.some((s) => entryTokens.has(s) || entryTokens.has(stripDefiniteArticle(s)))) {
+            overlap += 0.75;
+          }
+        }
+      }
+
+      // Fuzzy/phonetic fallback scoring for STT or spelling mistakes when exact overlap is weak
+      if (exactCoreOverlap < queryTokens.length) {
+        const fuzzyEntryArr = Array.from(fuzzyEntryTokens);
+        for (const fqt of fuzzyQueryTokens) {
+          const fqtStripped = stripDefiniteArticle(fqt);
+          if (fuzzyEntryTokens.has(fqt) || fuzzyEntryTokens.has(fqtStripped)) {
+            overlap += 0.65;
+            continue;
+          }
+          if (fqtStripped.length >= 4) {
+            const maxEdit = fqtStripped.length >= 7 ? 2 : 1;
+            const hasClose = fuzzyEntryArr.some(
+              (et) => et.length >= 4 && boundedLevenshtein(fqtStripped, et, maxEdit) <= maxEdit
+            );
+            if (hasClose) overlap += 0.55;
+          }
+        }
+      }
+
+      if (overlap > 0) {
+        const ratio = overlap / Math.max(1, queryTokens.length);
+        const tokenScore = Math.round(exactCoreOverlap * 16 + ratio * 28);
+        if (tokenScore > score) {
+          score = tokenScore;
+          matchedAlias = matchedAlias || entry.title;
+        } else if (score > 0 && exactCoreOverlap >= 2) {
+          score += 8;
+        }
+      }
+    }
+
+    if (score >= 42) {
+      const isAllowedForRole = entry.roles.includes(role);
+      results.push({
+        entry,
+        score: isAllowedForRole ? score + 5 : score,
+        matchedAlias: matchedAlias || entry.title,
+        isAllowedForRole,
+      });
+    }
+  }
+
+  return results.sort((a, b) => b.score - a.score);
+}
+
+/**
+ * Formats a structured KnowledgeEntry into an educational reply with clear
+ * role, route, requirements, offline behavior, and confirmation badges.
+ */
+export function formatKnowledgeEntryReply(
+  entry: KnowledgeEntry,
+  context: ScopedAssistantContext
+): GuideTopicReply {
+  const audience = resolveAssistantAudience(context);
+  const offlineSuffix = context.isOnline
+    ? ''
+    : ' (تنبيه: أنت غير متصل بالإنترنت حالياً؛ القراءة اللحظية والإجراءات السحابية متوقفة حتى عودة الاتصال.)';
+
+  const confirmText = entry.confirmationRequired
+    ? 'تأكيد صريح مطلوب'
+    : 'عرض / إرشاد دون تعديل تلقائي';
+
+  const roleNote =
+    audience === 'guest' &&
+    ['chats', 'notifications', 'complaints', 'scheduled_trips', 'driver_verification_status'].includes(entry.id)
+      ? ' ملاحظة: أنت تتصفح كزائر — سجّل دخولك للوصول الفعلي إلى هذه الميزة.'
+      : '';
+
+  const freshness: DataFreshnessStatus = context.isOnline ? 'localCache' : 'liveUnavailable';
+
+  return {
+    topicId: entry.id,
+    title: `استفسار تعليمي: ${entry.title}`,
+    replyText: `${entry.shortAnswer}${roleNote}${offlineSuffix}`,
+    bullets: [
+      `المسار داخل التطبيق: «${entry.route}» · (${confirmText})`,
+      `المتطلبات: ${entry.requirements}`,
+      `السلوك دون إنترنت: ${entry.offlineBehavior}`,
+      ...(entry.bullets || []),
+    ],
+    clarifyingQuestion: entry.clarifyingQuestion,
+    groundedSourceNote: context.isOnline
+      ? 'استفسار تعليمي من قاعدة المعرفة المحلية — لم يُنفّذ أي حجز أو قراءة لحظية من الخادم.'
+      : 'استفسار تعليمي محلي (غير متصل بالإنترنت — لا تتوفر قراءة لحظية).',
+    freshness,
+  };
+}
+
+/**
+ * Concise contrast reply when a user request conflicts with active role permissions or offline connectivity.
+ * Always states: conflict reason + allowed alternative + concrete next step.
+ */
+export function buildRoleOrConnectivityContrastReply(params: {
+  context: ScopedAssistantContext;
+  conflictType: 'role' | 'offline';
+  requestedLabel: string;
+}): GuideTopicReply {
+  const audience = resolveAssistantAudience(params.context);
+  const { conflictType, requestedLabel } = params;
+
+  if (conflictType === 'offline') {
+    const allowedAlt =
+      audience === 'driver'
+        ? 'استعراض الملخص المحفوظ، الإرشادات، وشروط التوثيق دون تعديل البيانات'
+        : audience === 'admin'
+        ? 'قراءة الملخص التشغيلي المحفوظ محلياً وشرح الصلاحيات'
+        : 'استعراض البيانات المحمّلة مسبقاً، شرح الوحدات، والتسعيرة المحفوظة إن وجدت';
+    return {
+      title: `تعارض اتصال: «${requestedLabel}» يتطلب إنترنت`,
+      replyText:
+        'لا يمكن تنفيذ أو جلب قراءة لحظية لهذا الطلب أثناء انقطاع الإنترنت، ولن أخمن أي نتيجة.',
+      bullets: [
+        `البديل المسموح الآن: ${allowedAlt}.`,
+        'الخطوة التالية: أعد الاتصال بالإنترنت ثم أعد إرسال نفس الطلب لتنفيذه أو قراءته مباشرة.',
+      ],
+      groundedSourceNote: 'القراءة اللحظية غير متاحة حالياً بسبب عدم وجود اتصال.',
+      freshness: 'liveUnavailable',
+    };
+  }
+
+  if (audience === 'guest') {
+    return {
+      title: `تعارض صلاحية: «${requestedLabel}» يتطلب تسجيل الدخول`,
+      replyText: 'أنت تتصفح كزائر حالياً، لذا تقتصر صلاحيتك على الشرح العام واستعراض المزايا.',
+      bullets: [
+        'البديل المسموح الآن: تصفّح شرح الحجز الفردي، الباصات والمقاعد المشتركة، أو التقديم كسائق.',
+        'الخطوة التالية: سجّل دخولك إلى حسابك ثم أعد إرسال الطلب لتنفيذه عبر بطاقة تأكيد.',
+      ],
+      groundedSourceNote: 'نطاق الدور: زائر (بدون تنفيذ أو قراءة بيانات حسابات).',
+      freshness: 'localCache',
+    };
+  }
+
+  if (audience === 'driver') {
+    return {
+      title: `تعارض دور: «${requestedLabel}» خارج صلاحية السائق`,
+      replyText: 'إجراءات الركاب (مثل إنشاء حجز مشوار) أو مهام الإدارة غير مفعّلة داخل حساب السائق.',
+      bullets: [
+        'البديل المسموح الآن: متابعة «طلبات المقاعد»، «حالتي الآن»، أو تعديل «تسعيرتي».',
+        'الخطوة التالية: اختر أحد أزرار السائق السريعة أو بدّل إلى حساب راكب إذا أردت حجز رحلة.',
+      ],
+      groundedSourceNote: 'نطاق الدور: السائق (سجلك الشخصي فقط).',
+      freshness: 'sessionSummary',
+    };
+  }
+
+  if (audience === 'admin') {
+    return {
+      title: `تعارض دور: «${requestedLabel}» مخصّص للراكب`,
+      replyText: 'حجز الرحلات الفردية والمقاعد المشتركة متاح لحساب الراكب فقط وليس من نطاق الإدارة.',
+      bullets: [
+        'البديل المسموح الآن: عرض «ملخص الطلبات المعلقة»، «إحصائيات التشغيل»، أو «ما صلاحياتي؟».',
+        'الخطوة التالية: اختر أحد الملخصات الإدارية المسموحة أو استخدم حساب راكب للحجز.',
+      ],
+      groundedSourceNote: 'نطاق الدور: الإدارة المصرّح بها ضمن حدود جلستك الحالية.',
+      freshness: 'sessionSummary',
+    };
+  }
+
+  return {
+    title: `تعارض دور: «${requestedLabel}» خارج نطاق الراكب`,
+    replyText: 'هذا الطلب يخص صلاحية السائق أو الإدارة المصرّح بها وليس متاحاً في حساب الراكب.',
+    bullets: [
+      'البديل المسموح الآن: الاستعلام عن التسعيرة، باص/مقعد مشترك، حجز مشوار فردي، أو التقديم كسائق.',
+      'الخطوة التالية: اكتب «كم السعر؟» أو «تقديم كسائق» أو «ماذا تعرف؟».',
+    ],
+    groundedSourceNote: 'نطاق الدور: الراكب.',
+    freshness: 'localCache',
+  };
+}
+
+/**
+ * Returns adaptive Quick Chips based on BOTH active role AND last intent/topic.
+ */
+export function getQuickPromptsForContext(
+  context: ScopedAssistantContext,
+  lastTopicId?: string
+): QuickPromptChip[] {
+  if (lastTopicId) {
+    const matchedEntry = KNOWLEDGE_BASE_ENTRIES.find((e) => e.id === lastTopicId);
+    if (matchedEntry?.followUpPrompts && matchedEntry.followUpPrompts.length > 0) {
+      return matchedEntry.followUpPrompts.slice(0, 4);
+    }
+  }
+
   const audience = resolveAssistantAudience(context);
   if (audience === 'guest') {
     return [
-      { id: 'guest_features', label: 'مزايا على وين', prompt: 'مزايا البرنامج' },
-      { id: 'guest_bus', label: 'باص إلى التواهي؟', prompt: 'باص إلى التواهي الآن؟' },
-      { id: 'guest_offline', label: 'دون إنترنت', prompt: 'كيف يعمل التطبيق دون إنترنت؟' },
-      { id: 'guest_confirm', label: 'بطاقات التأكيد', prompt: 'ما هي بطاقات التأكيد؟' },
+      { id: 'guest_features', label: 'ماذا تعرف؟', prompt: 'ماذا تعرف وما صلاحياتي؟' },
+      { id: 'guest_driver_apply', label: 'تقديم كسائق', prompt: 'تقديم كسائق' },
+      { id: 'guest_bus', label: 'باص إلى التواهي؟', prompt: 'هل يوجد باص إلى التواهي الآن؟' },
+      { id: 'guest_offline', label: 'دون إنترنت', prompt: 'كيف يعمل التطبيق بدون نت؟' },
     ];
   }
   if (audience === 'driver') {
@@ -173,22 +1202,22 @@ export function getQuickPromptsForContext(context: ScopedAssistantContext): Quic
       { id: 'drv_avail', label: 'حالة التوفر', prompt: 'حالتي الآن' },
       { id: 'drv_seats', label: 'طلبات المقاعد', prompt: 'طلبات المقاعد المشتركة' },
       { id: 'drv_price', label: 'تسعيرتي', prompt: 'كم سعري الافتراضي؟' },
-      { id: 'drv_trips', label: 'رحلاتي', prompt: 'ملخص رحلاتي' },
+      { id: 'drv_status', label: 'حالة التوثيق', prompt: 'حالة التوثيق' },
     ];
   }
   if (audience === 'admin') {
     return [
       { id: 'adm_reqs', label: 'ملخص الطلبات', prompt: 'ملخص الطلبات المعلقة' },
       { id: 'adm_stats', label: 'إحصائيات التشغيل', prompt: 'إحصائيات التشغيل' },
-      { id: 'adm_areas', label: 'المناطق المتاحة', prompt: 'المناطق المتاحة' },
+      { id: 'adm_perms', label: 'ما صلاحياتي؟', prompt: 'ما صلاحياتي؟' },
       { id: 'adm_confirm', label: 'بطاقات التأكيد', prompt: 'ما هي بطاقات التأكيد؟' },
     ];
   }
   return [
     { id: 'pax_fare', label: 'كم السعر؟', prompt: 'كم السعر؟' },
-    { id: 'pax_bus', label: 'باص إلى التواهي؟', prompt: 'باص إلى التواهي الآن؟' },
-    { id: 'pax_drivers', label: 'السائقون المتاحون', prompt: 'السائقون المتاحون الآن' },
-    { id: 'pax_trips', label: 'رحلاتي وطلباتي', prompt: 'طلباتي الحالية' },
+    { id: 'pax_bus', label: 'باص إلى التواهي؟', prompt: 'هل يوجد باص إلى التواهي الآن؟' },
+    { id: 'pax_driver_apply', label: 'تقديم كسائق', prompt: 'تقديم كسائق' },
+    { id: 'pax_trips', label: 'طلباتي الحالية', prompt: 'طلباتي الحالية' },
   ];
 }
 
@@ -206,136 +1235,144 @@ export function buildWelcomeTextAr(
   const modeHint = !options.isOnline
     ? ' أنت الآن غير متصل بالإنترنت: أعرض فقط البيانات المحفوظة محلياً في جلستك (ليست قراءة لحظية) ولن أخمّن أو أنفّذ أي حجز.'
     : options.isFallbackMode
-    ? ' المسار الأساسي على هذه الاستضافة هو الكتابة والإملاء الصوتي (إن دعمه المتصفح) والأدوات المحلية دون بث صوتي مباشر.'
+    ? ' المسار الأساسي على هذه الاستضافة الساكنة هو الكتابة والإملاء الصوتي (إن دعمه المتصفح) والأدوات المحلية دون بث صوتي مباشر.'
     : ' الإدخال الكتابي هو الأساسي، مع توفر خيار صوتي إضافي في شريط الأدوات.';
 
   if (audience === 'guest') {
     return {
       title: 'مساعد «على وين» · زائر',
-      text: `أهلاً بك! «على وين» منصة التنقل في عدن (الحجز الفردي، الباصات والمقاعد المشتركة، الخرائط، التسعيرة المعتمدة، المحادثات، الإشعارات، والعمل دون إنترنت).${modeHint}`,
+      text: `أهلاً بك! «على وين» منصة التنقل في عدن (الحجز الفردي، الباصات والمقاعد المشتركة، الخرائط، التسعيرة المعتمدة، التقديم كسائق، المحادثات، الإشعارات، والعمل دون إنترنت).${modeHint}`,
       bullets: [
         'استعرض شرح أي ميزة أو مسار بين مناطق عدن بحرية دون إنشاء أي حجز.',
-        'لتنفيذ حجز فردي أو مقعد مشترك أو فتح المحادثات والإشعارات، سجّل دخولك أولاً.',
-        'لا يُنفّذ أي تعديل تلقائياً؛ كل عملية تتم عبر بطاقة تأكيد صريحة.',
+        'لتنفيذ حجز فردي أو مقعد مشترك أو فتح المحادثات والإشعارات أو التقديم كسائق، سجّل دخولك أولاً.',
+        'مسح السجل من أعلى النافذة يؤثر على جلسة المساعد المحلية فقط.',
       ],
-      note: 'وضع الزائر: إرشادات عامة فقط بدون الوصول إلى بيانات الحسابات أو الأدوات الخاصة.',
+      note: 'نطاق الدور: زائر (إرشادات عامة فقط بدون الوصول إلى بيانات الحسابات).',
     };
   }
 
   if (audience === 'driver') {
     return {
       title: 'مساعد «على وين» · السائق',
-      text: `أقدر أساعدك في متابعة حالة التوفر، طلبات الركاب والمقاعد المشتركة، ضبط تسعيرتك، رحلاتك، المحادثات، والإشعارات.${modeHint}`,
+      text: `أقدر أساعدك في متابعة حالة التوفر، طلبات الركاب والمقاعد المشتركة، ضبط تسعيرتك، رحلاتك، المحادثات، وحالة التوثيق.${modeHint}`,
       bullets: [
-        'استخدم الأزرار السريعة بالأسفل أو اكتب طلبك بالعامية أو الفصحى.',
+        'استخدم الأزرار السريعة بالأسفل أو اكتب طلبك باللهجة العدنية أو الفصحى.',
         'البيانات الحية تتطلب اتصالاً بالإنترنت؛ عند الانقطاع أعرض الملخص المحمّل فقط.',
         'أي تعديل (توفر / سعر / قبول أو رفض طلب) يتطلب نقرة «تأكيد التنفيذ».',
       ],
-      note: 'نطاق السائق: سجلك الشخصي وطلباتك فقط دون بيانات السائقين الآخرين أو الإدارة.',
+      note: 'نطاق الدور: السائق (سجلك الشخصي فقط دون بيانات السائقين الآخرين).',
     };
   }
 
   if (audience === 'admin') {
     return {
       title: 'مساعد «على وين» · الإدارة المصرّح بها',
-      text: `أقدر أعرض لك الملخصات التشغيلية وملخص التوجيه وقائمة المناطق المسموح بها ضمن صلاحيات جلستك فقط، وأرشدك لأقسام التطبيق.${modeHint}`,
+      text: `أقدر أعرض لك الملخصات التشغيلية وملخص التوجيه المعلق والحالات العامة/الشكاوى ضمن صلاحيات جلستك فقط، وأرشدك لأقسام التطبيق.${modeHint}`,
       bullets: [
-        'تنفيذ الحجوزات الفردية خاص بحساب الراكب، أما عرض المعلومات والملخصات المسموحة فمتاح هنا.',
+        'تنفيذ الحجوزات الفردية خاص بحساب الراكب، أما عرض الملخصات والمعلومات المسموحة فمتاح هنا.',
         'التعديلات الحساسة تتم من لوحاتها المختصة أو عبر بطاقة تأكيد صريحة.',
         'تُميّز الردود دائماً بين ملخص الجلسة المحمّل والقراءة اللحظية من الخادم.',
       ],
-      note: 'نطاق الإدارة المصرّح بها: يعمل ضمن حدود صلاحيات جلستك الحالية فقط.',
+      note: 'نطاق الدور: الإدارة المصرّح بها ضمن حدود جلستك الحالية فقط.',
     };
   }
 
   return {
     title: 'مساعد «على وين» · الراكب',
-    text: `أقدر أساعدك في التفريق بين توفر الباصات والمقاعد المشتركة «الآن»، والحجز الفردي، والتسعيرة الرسمية، والمشاوير المجدولة، والمحادثات، والشكاوى.${modeHint}`,
+    text: `أقدر أساعدك في التفريق بين «باص / مقعد مشترك الآن»، و«مشوار فردي»، و«استفسار تعليمي»، بالإضافة للتسعيرة الرسمية والتقديم كسائق والعمل دون إنترنت.${modeHint}`,
     bullets: [
-      'اكتب مختصراً مثل «كم السعر؟» أو «باص إلى التواهي الآن؟» وسأساعدك بتأكيد قصدك دون حجز وهمي.',
-      'لحجز مباشر جهّز المسار بصيغة: «احجز لي من كريتر إلى المنصورة» (يتطلب اتصالاً وتأكيداً صريحاً).',
+      'اكتب مثلاً «هل يوجد باص إلى التواهي الآن؟» أو «كم السعر؟» أو «تقديم كسائق».',
+      'لحجز مباشر جهّز المسار: «احجز لي من كريتر إلى المنصورة» (يتطلب اتصالاً وتأكيداً صريحاً).',
       'المناطق المرجعية: البريقة، التواهي، الشيخ عثمان، العريش، المعلا، المنصورة، خور مكسر، دار سعد.',
     ],
-    note: 'نطاق الراكب: بياناتك + التسعيرة المنشورة + أعداد التوفر العامة بدون بيانات شخصية خاصة.',
+    note: 'نطاق الدور: الراكب (بياناتك + التسعيرة المنشورة + أعداد التوفر العامة).',
   };
 }
 
 export function buildRoleHelpReply(context: ScopedAssistantContext): GuideTopicReply {
   const audience = resolveAssistantAudience(context);
+  const offlineNotice = context.isOnline
+    ? ''
+    : ' (تنبيه: أنت غير متصل بالإنترنت حالياً — القراءة اللحظية متوقفة والاعتماد على الملخص المحلي فقط.)';
 
   if (audience === 'guest') {
     return {
-      title: 'دليل مزايا «على وين» وطريقة البدء',
-      replyText:
-        'فيما يلي وحدات برنامج «على وين» ومسار كل ميزة. تصفّح الشرح بحرية، وسجّل دخولك للوصول إلى الحجز والأدوات الخاصة:',
+      topicId: 'capabilities_overview',
+      title: 'استفسار تعليمي: نظرة شاملة على «على وين» وكيف تبدأ (زائر)',
+      replyText: `هذه القائمة المرتبة لجميع وحدات برنامج «على وين» المتاحة للاستكشاف وطريقة البدء كزائر.${offlineNotice}`,
       bullets: [
-        formatModuleLine(APP_MODULE_CATALOG[0]),
-        formatModuleLine(APP_MODULE_CATALOG[1]),
-        formatModuleLine(APP_MODULE_CATALOG[2]),
-        formatModuleLine(APP_MODULE_CATALOG[4]),
-        formatModuleLine(APP_MODULE_CATALOG[8]),
-        formatModuleLine(APP_MODULE_CATALOG[9]),
-        formatModuleLine(APP_MODULE_CATALOG[10]),
+        '1. الحجز الفردي والرحلات («خريطة عدن ← مشاويري»): يتطلب تسجيل الدخول كراكب، وتأكيداً صريحاً قبل إرسال الطلب.',
+        '2. الباصات والمقاعد المشتركة («خريطة الباصات»): استعراض الخطوط، والحجز بعد تسجيل الدخول.',
+        '3. الخرائط وتوفر السائقين: استعراض مديريات عدن المرجعية دون كشف بيانات شخصية.',
+        '4. التسعيرة الرسمية: معرفة آلية التسعير المعتمدة بين المناطق.',
+        '5. التقديم كسائق وشروط التوثيق («الملف الشخصي / التقديم كسائق»): إنشاء حساب ثم رفع المستندات للمراجعة اليدوية.',
+        '6. المحادثات، الإشعارات، الشكاوى، والمشاوير المجدولة: متاحة للمستخدمين المسجّلين بعد تسجيل الدخول.',
+        '7. العمل دون إنترنت (Offline-First / IndexedDB): تصفّح البيانات المحمّلة محلياً فقط عند الانقطاع.',
+        '8. بطاقات التأكيد ومسح السجل المحلي: لا يُنفّذ أي تعديل تلقائياً، ومسح السجل يؤثر على هذه الجلسة المحلية فقط.',
       ],
-      groundedSourceNote: 'وضع الزائر: سجّل دخولك لاستخدام أدوات الحساب والبيانات الحية.',
-      clarifyingQuestion: 'هل تريد شرحاً أوسع لـ «المقاعد المشتركة»، أم «العمل دون إنترنت»، أم «بطاقات التأكيد»؟',
+      groundedSourceNote: 'نطاق الدور: زائر — سجّل دخولك للوصول إلى الحجز والأدوات الخاصة.',
+      freshness: context.isOnline ? 'localCache' : 'liveUnavailable',
+      clarifyingQuestion: 'هل تريد شرحاً أوسع لـ «تقديم كسائق»، أم «العمل دون إنترنت»، أم «بطاقات التأكيد»؟',
     };
   }
 
   if (audience === 'driver') {
     return {
-      title: 'دليل مساعد «على وين» — نطاق السائق',
-      replyText:
-        'أساعدك هنا ضمن سجلك الشخصي فقط. كل تعديل يحتاج اتصالاً بالإنترنت وبطاقة تأكيد صريحة:',
+      topicId: 'capabilities_overview',
+      title: 'استفسار تعليمي: صلاحياتك وقدرات المساعد (نطاق السائق)',
+      replyText: `هذه القائمة المرتبة لكل ما يغطيه المساعد ضمن سجلك الشخصي كسائق فقط.${offlineNotice}`,
       bullets: [
-        'حالة التوفر («مشاويري» أو: «خليني متاح / مشغول / غير متصل» مع بطاقة تأكيد).',
-        formatModuleLine(APP_MODULE_CATALOG[1]),
-        formatModuleLine(APP_MODULE_CATALOG[3]),
-        formatModuleLine(APP_MODULE_CATALOG[4]),
-        formatModuleLine(APP_MODULE_CATALOG[5]),
-        formatModuleLine(APP_MODULE_CATALOG[6]),
-        formatModuleLine(APP_MODULE_CATALOG[8]),
-        formatModuleLine(APP_MODULE_CATALOG[9]),
+        '1. حالة التوفر («حالتي الآن» / «خليني متاح أو مشغول أو غير متصل»): التغيير يتم عبر بطاقة تأكيد صريحة.',
+        '2. طلبات الركاب والمقاعد المشتركة («طلبات المقاعد»): متابعة الطلبات المسندة لك والمفتوحة والقبول/الرفض بالتأكيد.',
+        '3. ضبط التسعيرة الافتراضية («كم سعري الافتراضي؟» / «عدّل سعري إلى [مبلغ]»): عبر بطاقة تأكيد صريحة.',
+        '4. ملخص رحلاتك وأجورك المسجلة («رحلاتي» / «ملخص الأجور»): سجلك الشخصي فقط.',
+        '5. المحادثات والإشعارات والشكاوى والمشاوير المجدولة: ضمن أطراف رحلتك وحسابك فقط.',
+        '6. التوثيق وحالة اعتماد الحساب («حالة التوثيق»): المراجعة يدوية من الجهة المختصة داخل التطبيق.',
+        '7. العمل دون إنترنت (Offline-First / IndexedDB): قراءة الملخص المحمّل فقط عند الانقطاع دون تنفيذ تعديلات.',
+        '8. مسح السجل المحلي: يؤثر على جلسة المساعد المحلية فقط دون المساس برحلاتك أو حسابك.',
       ],
-      groundedSourceNote: 'النطاق النشط: السائق (سجلك الشخصي فقط دون بيانات السائقين الآخرين أو الإدارة).',
+      groundedSourceNote: 'نطاق الدور: السائق (سجلك الشخصي فقط دون بيانات السائقين الآخرين).',
+      freshness: context.isOnline ? 'localCache' : 'liveUnavailable',
     };
   }
 
   if (audience === 'admin') {
     return {
-      title: 'دليل مساعد «على وين» — نطاق الإدارة المصرّح بها',
-      replyText:
-        'أعرض لك الملخصات والإرشادات المسموح بها ضمن حدود صلاحيات جلستك الحالية فقط (الحجز الفردي يخص حساب الراكب، لكن عرض المعلومات المسموحة متاح هنا):',
+      topicId: 'capabilities_overview',
+      title: 'استفسار تعليمي: صلاحياتك وقدرات المساعد (الإدارة المصرّح بها)',
+      replyText: `هذه القائمة المرتبة للملخصات والمهام المسموح بها ضمن حدود جلستك الحالية فقط. ملاحظة مهمة: تنفيذ الحجز الفردي أو حجز مقعد مشترك مخصّص لحساب الراكب ويُرفض من حساب الإدارة.${offlineNotice}`,
       bullets: [
-        'الإحصائيات التشغيلية المتاحة لجلستك (السائقون، الرحلات النشطة والمكتملة، الطلبات المفتوحة).',
-        'ملخص التوجيه المعلق المصرّح بمتابعته (التنفيذ التفصيلي عبر لوحة العمليات).',
-        formatModuleLine(APP_MODULE_CATALOG[5]),
-        formatModuleLine(APP_MODULE_CATALOG[6]),
-        formatModuleLine(APP_MODULE_CATALOG[8]),
-        formatModuleLine(APP_MODULE_CATALOG[10]),
+        '1. الملخصات التشغيلية المصرّح بها: أعداد السائقين، الرحلات النشطة والمكتملة، والطلبات المفتوحة في نطاق جلستك.',
+        '2. ملخص التوجيه المعلق: استعراض الطلبات المعلقة المصرّح بمتابعتها (التوجيه التفصيلي يتم من لوحة العمليات).',
+        '3. الحالات العامة والشكاوى والإشعارات: ضمن الصلاحيات الممنوحة لجلستك الحالية فقط.',
+        '4. قوائم المناطق والباصات المرجعية: متابعة المعلومات العامة دون إنشاء حجوزات ركاب.',
+        '5. العمل دون إنترنت (Offline-First / IndexedDB): يعرض الملخص المحمّل محلياً فقط دون ادعاء قراءة لحظية.',
+        '6. بطاقات التأكيد ومسح السجل المحلي: أي إجراء مدعوم يحتاج تأكيداً صريحاً، ومسح السجل محلي فقط.',
       ],
-      groundedSourceNote: 'النطاق النشط: الإدارة المصرّح بها وفق صلاحيات الجلسة الحالية فقط.',
+      groundedSourceNote: 'نطاق الدور: الإدارة المصرّح بها ضمن حدود صلاحيات جلستك الحالية فقط.',
+      freshness: context.isOnline ? 'localCache' : 'liveUnavailable',
     };
   }
 
   return {
-    title: 'دليل مساعد «على وين» — نطاق الراكب',
-    replyText:
-      'أساعدك في كل وحدات الراكب داخل «على وين» وأفرّق بين توفر الباص/المقعد المشترك، الحجز الفردي، والشرح التعليمي:',
+    topicId: 'capabilities_overview',
+    title: 'استفسار تعليمي: كل وحدات «على وين» وصلاحياتك (نطاق الراكب)',
+    replyText: `هذه القائمة المرتبة لجميع الوحدات المتاحة ضمن حساب الراكب مع الفصل بين «باص/مقعد مشترك الآن»، «مشوار فردي»، و«استفسار تعليمي».${offlineNotice}`,
     bullets: [
-      formatModuleLine(APP_MODULE_CATALOG[0]),
-      formatModuleLine(APP_MODULE_CATALOG[1]),
-      formatModuleLine(APP_MODULE_CATALOG[2]),
-      formatModuleLine(APP_MODULE_CATALOG[3]),
-      formatModuleLine(APP_MODULE_CATALOG[4]),
-      formatModuleLine(APP_MODULE_CATALOG[5]),
-      formatModuleLine(APP_MODULE_CATALOG[6]),
-      formatModuleLine(APP_MODULE_CATALOG[7]),
-      formatModuleLine(APP_MODULE_CATALOG[8]),
-      formatModuleLine(APP_MODULE_CATALOG[9]),
-      formatModuleLine(APP_MODULE_CATALOG[10]),
+      `1. ${formatModuleLine(APP_MODULE_CATALOG[0])}`,
+      `2. ${formatModuleLine(APP_MODULE_CATALOG[1])}`,
+      `3. ${formatModuleLine(APP_MODULE_CATALOG[2])}`,
+      `4. ${formatModuleLine(APP_MODULE_CATALOG[3])}`,
+      `5. ${formatModuleLine(APP_MODULE_CATALOG[4])}`,
+      `6. ${formatModuleLine(APP_MODULE_CATALOG[5])}`,
+      `7. ${formatModuleLine(APP_MODULE_CATALOG[6])}`,
+      `8. ${formatModuleLine(APP_MODULE_CATALOG[7])}`,
+      `9. ${formatModuleLine(APP_MODULE_CATALOG[8])}`,
+      `10. ${formatModuleLine(APP_MODULE_CATALOG[9])}`,
+      `11. ${formatModuleLine(APP_MODULE_CATALOG[10])}`,
     ],
-    groundedSourceNote: 'النطاق النشط: الراكب (بياناتك + التسعيرة المنشورة + أعداد التوفر العامة).',
+    groundedSourceNote: 'نطاق الدور: الراكب (بياناتك + التسعيرة المنشورة + أعداد التوفر العامة).',
+    freshness: context.isOnline ? 'localCache' : 'liveUnavailable',
   };
 }
 
@@ -374,8 +1411,8 @@ export function buildSafeDisambiguationReply(params: {
       : '';
 
   const liveReadDisclosure = !context.isOnline
-    ? 'حالة البيانات: أنت غير متصل بالإنترنت حالياً — القراءة اللحظية غير متوفرة، وما يظهر يقتصر على ملخص الجلسة المحمّل فقط.'
-    : 'حالة البيانات: هذا ربط وتوضيح من ملخص الجلسة/المناطق المحمّل وليس حجزاً منفّذاً أو تتبعاً لحظياً للباصات خارج الأداة الحية.';
+    ? 'حالة البيانات: أنت غير متصل بالإنترنت حالياً — القراءة اللحظية غير متوفرة، والمعروض يقتصر على ملخص الجلسة المحمّل فقط.'
+    : 'حالة البيانات: هذا توضيح من ملخص الجلسة/المناطق المحمّل وليس قراءة لحظية من الشارع أو حجزاً منفّذاً.';
 
   if (context.role === 'admin' && context.isAuthenticated) {
     const openCount = context.availabilityFlags.requestsLoaded
@@ -383,9 +1420,10 @@ export function buildSafeDisambiguationReply(params: {
       : null;
     const areaCount = context.areas.length;
     return {
-      title: routeLabel ? `توضيح نطاق الطلب: ${routeLabel}` : 'توضيح نوع الطلب (نطاق الإدارة المصرّح بها)',
-      replyText:
-        `تنفيذ الحجز الفردي أو حجز المقعد مخصّص لحساب الراكب، أما عرض المعلومات المسموحة ضمن جلستك فمتاح. ${liveReadDisclosure}`,
+      title: routeLabel
+        ? `توضيح نطاق الطلب (${routeLabel}) — الإدارة المصرّح بها`
+        : 'توضيح نوع الطلب — الإدارة المصرّح بها',
+      replyText: `تنفيذ «مشوار فردي» أو حجز «باص / مقعد مشترك» مخصّص لحساب الراكب، أما عرض المعلومات المسموحة ضمن جلستك فمتاح. ${liveReadDisclosure}`,
       bullets: [
         areaCount > 0
           ? `ملخص المناطق المحمّل في جلستك: ${areaCount} منطقة مسجلة.`
@@ -393,50 +1431,51 @@ export function buildSafeDisambiguationReply(params: {
         openCount !== null
           ? `ملخص الطلبات المعلقة المصرّح بعرضها: ${openCount} طلب.`
           : 'ملخص الطلبات المفتوحة غير محمّل حالياً في الجلسة.',
-        'هل تقصد: (1) ملخص الطلبات والتوجيه، أم (2) إحصائيات التشغيل، أم (3) استعراض المناطق المتاحة؟',
+        '(1) ملخص الطلبات والتوجيه، (2) إحصائيات التشغيل، (3) استعراض المناطق المتاحة، (4) استفسار تعليمي عن صلاحياتك.',
       ],
       clarifyingQuestion: 'اختر ما تريد عرضه: «ملخص الطلبات» أو «إحصائيات التشغيل» أو «المناطق المتاحة».',
       groundedSourceNote: 'فصل واضح: رفض تنفيذ الحجز لا يمنع عرض المعلومات المسموحة لدورك.',
+      freshness: context.isOnline ? 'sessionSummary' : 'liveUnavailable',
     };
   }
 
   if (audience === 'driver') {
     return {
-      title: routeLabel ? `توضيح قصدك: ${routeLabel}` : 'توضيح نوع الطلب (نطاق السائق)',
-      replyText:
-        `حتى لا أفترض إجراءً خاطئاً أو أنشئ طلباً غير مطلوب: ${liveReadDisclosure}`,
+      title: routeLabel ? `توضيح قصدك (${routeLabel}) — السائق` : 'توضيح نوع الطلب — السائق',
+      replyText: `حتى لا أفترض إجراءً خاطئاً أو أنشئ طلباً غير مطلوب: ${liveReadDisclosure}`,
       bullets: [
-        '(1) متابعة طلبات الركاب والمقاعد المشتركة المسندة لك أو المفتوحة.',
-        '(2) عرض أو تعديل تسعيرتك الافتراضية (التعديل يتم عبر بطاقة تأكيد صريحة).',
-        '(3) عرض أو تغيير حالة التوفر (متاح / مشغول / غير متصل) عبر بطاقة تأكيد.',
-        ...(routeLabel ? ['تنبيه: إنشاء حجوزات الركاب يتم من حساب الراكب فقط.'] : []),
+        '(أ) باص / مقعد مشترك: متابعة طلبات الركاب والمقاعد المشتركة المسندة لك أو المفتوحة.',
+        '(ب) مشوار فردي: إنشاء حجوزات الركاب يتم من حساب الراكب فقط، ويمكنك هنا قبول الطلبات المسندة لك.',
+        '(ج) استفسار تعليمي / إعدادات: عرض أو تعديل تسعيرتك الافتراضية أو حالة التوفر (عبر بطاقة تأكيد صريحة).',
       ],
       clarifyingQuestion: 'هل تقصد «طلبات المقاعد» أم «حالتي الآن» أم «تسعيرتي الحالية»؟',
       groundedSourceNote: 'تخمين منضبط بدون تنفيذ تلقائي أو بيانات خارج سجلك.',
+      freshness: context.isOnline ? 'sessionSummary' : 'liveUnavailable',
     };
   }
 
   if (audience === 'guest') {
     const intentHint = hasBusWord
-      ? 'يبدو أنك تسأل عن توفر باص أو خط / مقعد مشترك.'
+      ? 'يبدو أنك تسأل عن «باص / مقعد مشترك الآن».'
       : hasFareWord
-      ? 'يبدو أنك تسأل عن التسعيرة الرسمية.'
+      ? 'يبدو أنك تسأل عن التسعيرة الرسمية (استفسار تعليمي/تسعيرة).'
       : hasBookingWord
-      ? 'يبدو أنك ترغب بحجز مشوار أو معرفة طريقته.'
+      ? 'يبدو أنك ترغب بحجز «مشوار فردي» أو معرفة طريقته.'
       : routeLabel
-      ? `ذكرت «${routeLabel}» (منطقة مرجعية للمسارات فقط — لا يُنشأ أي حجز).`
+      ? `ذكرت «${routeLabel}» (منطقة مرجعية للمسارات فقط — لن يُنشأ أي حجز).`
       : 'صياغة سؤالك مختصرة وتحتمل أكثر من قصد.';
 
     return {
-      title: routeLabel ? `خيارات مقترحة بخصوص ${routeLabel}` : 'توضيح قصدك قبل الرد',
+      title: routeLabel ? `توضيح قصدك بخصوص ${routeLabel}` : 'توضيح قصدك قبل الرد',
       replyText: `${intentHint} أنت تتصفح كزائر حالياً. ${liveReadDisclosure}`,
       bullets: [
-        '(أ) توفر باص / خط / مقعد مشترك الآن: راجع «خريطة الباصات» بعد تسجيل الدخول لقراءة لحظية حقيقية.',
-        '(ب) طلب مشوار أو حجز فردي: سجّل دخولك ثم استخدم «خريطة عدن» أو اكتب «احجز لي من [منطقة] إلى [منطقة]».',
-        '(ج) استفسار تعليمي أو تسعيرة: اكتب «كيف أحجز؟» أو «مزايا البرنامج» أو «كيف يعمل التطبيق دون إنترنت؟».',
+        '(أ) باص / مقعد مشترك الآن: راجع «خريطة الباصات» بعد تسجيل الدخول لقراءة لحظية حقيقية.',
+        '(ب) مشوار فردي: سجّل دخولك ثم استخدم «خريطة عدن» أو اكتب «احجز لي من [منطقة] إلى [منطقة]».',
+        '(ج) استفسار تعليمي أو تسعيرة: اكتب «كيف أحجز؟» أو «ماذا تعرف؟» أو «تقديم كسائق».',
       ],
-      clarifyingQuestion: 'أي خيار تقصد: (أ) مقعد مشترك، (ب) مشوار فردي، أم (ج) شرح/تسعيرة؟',
-      groundedSourceNote: 'وضع الزائر: تخمين منضبط بدون تنفيذ أو عرض بيانات خاصة.',
+      clarifyingQuestion: 'أي خيار تقصد: (أ) باص/مقعد مشترك، (ب) مشوار فردي، أم (ج) استفسار تعليمي/تسعيرة؟',
+      groundedSourceNote: 'نطاق الدور: زائر — تخمين منضبط بدون تنفيذ أو حجز وهمي.',
+      freshness: context.isOnline ? 'localCache' : 'liveUnavailable',
     };
   }
 
@@ -451,33 +1490,34 @@ export function buildSafeDisambiguationReply(params: {
   if (hasBusWord || hasNowWord) {
     optionsList.push(
       routeLabel
-        ? `(أ) توفر باص / خط / مقعد مشترك ${routeLabel} الآن — اكتب «باص ${routeLabel} الآن؟» أو افتح «خريطة الباصات».`
-        : '(أ) توفر باص / خط / مقعد مشترك الآن — اكتب مثلاً: «باص من المعلا إلى التواهي الآن؟».'
+        ? `(أ) باص / مقعد مشترك الآن (${routeLabel}) — اكتب «هل يوجد باص ${routeLabel} الآن؟» أو افتح «خريطة الباصات».`
+        : '(أ) باص / مقعد مشترك الآن — اكتب مثلاً: «هل يوجد باص من المعلا إلى التواهي الآن؟».'
     );
   } else {
     optionsList.push(
-      '(أ) توفر باص / خط / مقعد مشترك الآن (من «خريطة الباصات» أو بطلب «احجز مقعد مشترك»).'
+      '(أ) باص / مقعد مشترك الآن — من «خريطة الباصات» أو بطلب «احجز مقعد مشترك».'
     );
   }
   optionsList.push(
     originAreaName && destinationAreaName
-      ? `(ب) طلب مشوار أو حجز فردي (${originAreaName} ← ${destinationAreaName}) — اكتب «احجز لي من ${originAreaName} إلى ${destinationAreaName}» لتجهيز بطاقة تأكيد حقيقية.`
+      ? `(ب) مشوار فردي (${originAreaName} ← ${destinationAreaName}) — اكتب «احجز لي من ${originAreaName} إلى ${destinationAreaName}» لتجهيز بطاقة تأكيد.`
       : destinationAreaName
-      ? `(ب) طلب مشوار فردي إلى ${destinationAreaName} — حدد منطقة الانطلاق (مثال: «احجز لي من كريتر إلى ${destinationAreaName}»).`
-      : '(ب) طلب مشوار أو حجز فردي — حدد الانطلاق والوجهة (مثال: «احجز لي من كريتر إلى المنصورة»).'
+      ? `(ب) مشوار فردي إلى ${destinationAreaName} — حدد الانطلاق (مثال: «احجز لي من كريتر إلى ${destinationAreaName}»).`
+      : '(ب) مشوار فردي — حدد الانطلاق والوجهة (مثال: «احجز لي من كريتر إلى المنصورة»).'
   );
   optionsList.push(
     originAreaName && destinationAreaName
-      ? `(ج) استعلام التسعيرة الرسمية — اكتب «كم السعر من ${originAreaName} إلى ${destinationAreaName}؟».`
-      : '(ج) استعلام تسعيرة أو شرح — اكتب «كم السعر من [منطقة] إلى [منطقة]؟» أو «كيف أحجز؟».'
+      ? `(ج) استفسار تعليمي / تسعيرة — اكتب «كم السعر من ${originAreaName} إلى ${destinationAreaName}؟».`
+      : '(ج) استفسار تعليمي / تسعيرة — اكتب «كم السعر من [منطقة] إلى [منطقة]؟» أو «كيف أحجز؟».'
   );
 
   return {
-    title: routeLabel ? `ماذا تقصد بخصوص «${routeLabel}»؟` : 'توضيح قصدك (دون حجز وهمي)',
+    title: routeLabel ? `توضيح قصدك بخصوص «${routeLabel}»` : 'توضيح قصدك (دون حجز وهمي)',
     replyText: `${areaHint} اختر الاحتمال الأقرب لطلبك. ${liveReadDisclosure}`,
     bullets: optionsList,
-    clarifyingQuestion: 'هل تقصد: (أ) مقعداً مشتركاً، (ب) مشواراً فردياً، أم (ج) استعلام تسعيرة/شرح؟',
+    clarifyingQuestion: 'هل تقصد: (أ) باص/مقعد مشترك الآن، (ب) مشوار فردي، أم (ج) استفسار تعليمي/تسعيرة؟',
     groundedSourceNote: 'تخمين منضبط: لم يُنشأ أي حجز أو تخمين سعر غير موثق.',
+    freshness: context.isOnline ? 'sessionSummary' : 'liveUnavailable',
   };
 }
 
@@ -496,21 +1536,21 @@ export function buildUnknownFallbackReply(
   const bullets =
     audience === 'guest'
       ? [
-          'اسأل عن: مزايا «على وين»، الباصات والمقاعد المشتركة، الحجز الفردي، الخرائط، العمل دون إنترنت، التوثيق، أو بطاقات التأكيد.',
+          'اسأل عن: ماذا تعرف، تقديم كسائق، شروط السائق، الباصات والمقاعد المشتركة، الحجز الفردي، العمل دون نت، أو بطاقات التأكيد.',
           'سجّل دخولك للوصول إلى الحجز الفعلي والمحادثات والإشعارات وبيانات حسابك.',
         ]
       : audience === 'driver'
       ? [
-          'جرّب الأزرار السريعة: «حالة التوفر»، «طلبات المقاعد»، «تسعيرتي»، أو «رحلاتي».',
+          'جرّب الأزرار السريعة: «حالة التوفر»، «طلبات المقاعد»، «تسعيرتي»، أو «حالة التوثيق».',
           'لتحديث بياناتك اكتب مثلاً: «خليني متاح» أو «عدّل سعري إلى 2000» (عبر بطاقة تأكيد صريحة).',
         ]
       : audience === 'admin'
       ? [
-          'جرّب الأزرار السريعة: «ملخص الطلبات»، «إحصائيات التشغيل»، «المناطق المتاحة»، أو «بطاقات التأكيد».',
+          'جرّب الأزرار السريعة: «ملخص الطلبات»، «إحصائيات التشغيل»، «ما صلاحياتي؟»، أو «بطاقات التأكيد».',
           'رفض تنفيذ الحجوزات لا يمنع عرض الملخصات والمعلومات المسموحة لدورك.',
         ]
       : [
-          'جرّب الأزرار السريعة: «كم السعر؟»، «باص إلى التواهي؟»، «السائقون المتاحون»، أو «رحلاتي وطلباتي».',
+          'جرّب الأزرار السريعة: «كم السعر؟»، «باص إلى التواهي؟»، «تقديم كسائق»، أو «طلباتي الحالية».',
           'لطلب حجز رحلة اكتب مثلاً: «احجز لي من كريتر إلى المنصورة» (لن يُرسل الطلب إلا بعد نقرة «تأكيد التنفيذ»).',
         ];
 
@@ -518,195 +1558,32 @@ export function buildUnknownFallbackReply(
     title: !options.isOnline
       ? 'نقص اتصال — قراءة محلية فقط'
       : 'وضع المساعد المحلي — اختر طلبك بوضوح',
-    replyText: `${connectivityNote} اكتب طلبك باختصار أو اضغط «مساعدة».`,
+    replyText: `${connectivityNote} اكتب طلبك باختصار أو اضغط «ماذا تعرف؟».`,
     bullets,
     groundedSourceNote: !options.isOnline
       ? 'الوضع غير المتصل: ملخص جلسة محلي فقط دون تخمين أو تنفيذ.'
       : options.isFallbackMode
-      ? 'الوضع البديل النشط: الكتابة والإملاء والأدوات المحلية دون وعود ببث صوتي مباشر.'
+      ? 'الوضع البديل النشط: الكتابة والإملاء والأدوات المحلية دون بث صوتي مباشر.'
       : 'لا يتم اختلاق أي إجابة غير مسندة بسياق الحساب النشط.',
+    freshness: !options.isOnline ? 'liveUnavailable' : 'localCache',
   };
 }
 
 /**
- * Answers informational/how-to questions about Ala Wayn's features strictly
- * scoped to the caller's actual audience (guest / passenger / driver / admin).
+ * Answers informational/how-to questions about Ala Wayn's features using the
+ * structured knowledge base with Arabic + Yemeni/Adeni scoring.
  */
 export function matchAppGuideTopic(
   normText: string,
   context: ScopedAssistantContext
 ): GuideTopicReply | null {
   const audience = resolveAssistantAudience(context);
-  const offlineSuffix = context.isOnline
-    ? ''
-    : ' (تنبيه: أنت غير متصل بالإنترنت حالياً؛ أي إرسال أو قراءة لحظية سيتطلب عودة الاتصال.)';
+  const hits = searchKnowledgeBase(normText, audience);
+  if (hits.length === 0) return null;
 
-  // Offline-first / IndexedDB / connectivity
-  if (/(اوفلاين|دون انترنت|بدون انترنت|انقطاع الانترنت|indexeddb|تخزين محلي|مزامنه|المزامنه|وضع المحلي|الوضع البديل|انقطع النت|ما في نت|مفيش نت|النت ضعيف)/.test(normText)) {
-    return {
-      title: 'العمل دون إنترنت (Offline-First / IndexedDB)',
-      replyText: `يحفظ التطبيق البيانات المسموحة المحمّلة مسبقاً محلياً عبر IndexedDB وذاكرة الجلسة المعزولة لكل مستخدم لتبقى قابلة للعرض عند انقطاع الاتصال.${offlineSuffix}`,
-      bullets: [
-        'الصلاحية: متاح لجميع الأدوار · المسار: تلقائي داخل التطبيق.',
-        'ما يعمل دون إنترنت: تصفّح البيانات المحمّلة مسبقاً، الإرشادات، والردود المحلية دون تخمين.',
-        'ما يتطلب إنترنت: الحجز الفردي، المقاعد المشتركة، تحديث توفر السائق أو تسعيرته، المحادثات، الشكاوى، والقراءة اللحظية.',
-      ],
-      groundedSourceNote: 'دليل حالة الاتصال والمزامنة في «على وين».',
-    };
+  const top = hits[0];
+  if (top.entry.id === 'capabilities_overview') {
+    return buildRoleHelpReply(context);
   }
-
-  // Confirmation cards & clearing session history
-  if (/(بطاقه تاكيد|بطاقات التاكيد|تاكيد التنفيذ|مسح السجل|حذف السجل|مسح المحادثه|حذف المحادثه|تفريغ المحادثه|امان المساعد|خصوصيه المساعد|هل تنفذ تلقائي|ينفذ لحاله)/.test(normText)) {
-    return {
-      title: 'بطاقات التأكيد ومسح السجل المحلي',
-      replyText:
-        'يعتمد مساعد «على وين» قاعدة أمان صارمة: لا يُنفّذ أي حجز أو إلغاء أو تعديل سعر/توفر أو تعليم إشعارات أو مسح سجل تلقائياً.',
-      bullets: [
-        'الصلاحية: جميع الأدوار · المسار: نافذة المساعد (وأيقونة سلة المهملات لمسح الجلسة المحلية).',
-        'قبل أي عملية تعديلية تظهر بطاقة تأكيد بتفاصيلها الدقيقة مع زري «تأكيد التنفيذ» و«إلغاء».',
-        'بعد التأكيد ينتظر المساعد رد الخادم الفعلي؛ ومسح السجل يحذف جلسة المساعد المحلية فقط دون المساس بحسابك أو رحلاتك.',
-      ],
-      groundedSourceNote: 'بوابة التأكيد الصريحة مفعّلة في جميع الأوضاع (المباشر والبديل).',
-    };
-  }
-
-  // Verification & account status
-  if (/(توثيق|موثق|حاله الحساب|حالة حسابي|اعتماد الحساب|تقديم كسائق|انضمام كسائق|مراجعه الحساب|ملفي الشخصي|الملف الشخصي|تغيير الاسم|تعديل بياناتي)/.test(normText)) {
-    if (audience === 'guest') {
-      return {
-        title: 'التوثيق وحالات الحساب',
-        replyText:
-          'لإدارة حسابك أو متابعة حالة التوثيق أو التقديم كسائق، سجّل دخولك أولاً ثم افتح «الملف الشخصي».',
-        bullets: [
-          'الصلاحية: المستخدمون المسجّلون · يتطلب إنترنت لتحديث البيانات.',
-          'تتم مراجعة طلبات الحسابات والسائقين يدوياً من الجهة المختصة، ولا يعتمد المساعد أي حساب تلقائياً.',
-        ],
-        groundedSourceNote: 'يتطلب تسجيل الدخول واتصالاً بالإنترنت.',
-      };
-    }
-    return {
-      title: 'التوثيق وحالات الحساب',
-      replyText: `يمكنك متابعة بياناتك وحالة توثيق حسابك من قسم «الملف الشخصي».${offlineSuffix}`,
-      bullets: [
-        'الصلاحية: حسابك الشخصي فقط · يتطلب إنترنت لحفظ أي تحديث.',
-        audience === 'driver'
-          ? 'حالة اعتماد السائق تظهر داخل حسابك؛ ولا يُعدّل المساعد حالة الاعتماد.'
-          : 'مراجعة توثيق الحساب أو طلبات الانضمام تتم يدوياً من الجهة المختصة داخل المنصة.',
-      ],
-      groundedSourceNote: 'المساعد لا ينفّذ أي اعتماد أو توثيق حساب تلقائياً.',
-    };
-  }
-
-  // In-app chats (how-to / where to find)
-  if (/(كيف اتواصل|وين المحادث|اين المحادث|دردشه مع السائق|دردشه مع الراكب|رسائل صوتيه في الشات|المحادثات الفوريه|شرح المحادثات)/.test(normText)) {
-    return {
-      title: 'المحادثات داخل التطبيق',
-      replyText:
-        audience === 'guest'
-          ? 'ميزة «المحادثات» مخصّصة للمستخدمين المسجّلين للتواصل المباشر بين الراكب والسائق بعد تسجيل الدخول.'
-          : `تجد محادثاتك في قسم «المحادثات» بالقائمة الرئيسية.${offlineSuffix}`,
-      bullets: [
-        'الصلاحية: أطراف الرحلة فقط (راكب / سائق) · يتطلب إنترنت لتسليم الرسائل الجديدة.',
-        'تدعم الرسائل النصية والصوتية والصور وإيصالات القراءة.',
-      ],
-      groundedSourceNote: audience === 'guest' ? 'يتطلب تسجيل الدخول.' : 'المحادثات معزولة لأطرافها فقط.',
-    };
-  }
-
-  // Notifications (how-to / where to find)
-  if (/(كيف اعرف الاشعار|وين الاشعار|اين الاشعار|مركز الاشعارات|شرح التنبيهات)/.test(normText)) {
-    return {
-      title: 'الإشعارات والتنبيهات',
-      replyText:
-        audience === 'guest'
-          ? 'سجّل دخولك للوصول إلى قسم «الإشعارات» ومتابعة تنبيهات المشاوير والجدولة.'
-          : `تجد تنبيهات حسابك في قسم «الإشعارات».${offlineSuffix}`,
-      bullets: [
-        'الصلاحية: راكب / سائق / إدارة مصرّح بها · يتطلب إنترنت لتحديث الحالة.',
-        'اكتب «علّم الإشعارات كمقروءة» لتجهيز بطاقة تأكيد صريحة قبل التحديث.',
-      ],
-      groundedSourceNote: audience === 'guest' ? 'يتطلب تسجيل الدخول.' : 'النطاق: إشعارات حسابك فقط.',
-    };
-  }
-
-  // Complaints (how-to / where to find)
-  if (/(كيف اشتكي|وين الشكاوي|اين الشكاوي|تقديم بلاغ|شرح الشكاوي|كيف ارفع شكوي)/.test(normText)) {
-    return {
-      title: 'الشكاوى والبلاغات',
-      replyText:
-        audience === 'guest'
-          ? 'لتقديم شكوى أو متابعة بلاغ، سجّل دخولك أولاً ثم افتح قسم «الشكاوى والبلاغات».'
-          : `يمكنك تقديم ومتابعة البلاغات من قسم «الشكاوى والبلاغات».${offlineSuffix}`,
-      bullets: [
-        'الصلاحية: راكب / سائق / إدارة مصرّح بها ضمن النطاق المسموح.',
-        'الإرسال من المساعد يتطلب اتصالاً بالإنترنت وبطاقة تأكيد صريحة تحتوي العنوان والتفاصيل.',
-      ],
-      groundedSourceNote: audience === 'guest' ? 'يتطلب تسجيل الدخول.' : 'تتبع البلاغات مرتبط بنطاق حسابك.',
-    };
-  }
-
-  // Shared routes / seats (how-to ONLY)
-  if (/(ما هي المقاعد المشتركه|ايش المقاعد المشتركه|كيف احجز مقعد|شرح خطوط السير|شرح المقاعد|شرح الباصات|وين خريطه الباصات|اين خريطه الباصات)/.test(normText)) {
-    return {
-      title: 'الباصات والمقاعد المشتركة',
-      replyText:
-        audience === 'guest'
-          ? 'يتيح قسم «خريطة الباصات» استعراض خطوط السير والمقاعد المشتركة وتوفر السائقين المعتمدين؛ سجّل دخولك لحجز مقعد.'
-          : `تجد خطوط السير والمقاعد المشتركة والبحث بالكود أو اللوحة داخل قسم «خريطة الباصات».${offlineSuffix}`,
-      bullets: [
-        'الصلاحية: زائر (استعراض) / راكب (حجز مقعد) / سائق (متابعة) / إدارة مصرّح بها (ملخص).',
-        'حجز المقعد أو إلغاؤه يتطلب اتصالاً بالإنترنت وتأكيداً صريحاً عبر بطاقة تأكيد.',
-      ],
-      groundedSourceNote: 'استفسار تعليمي — لم يُنفّذ أي حجز أو قراءة لحظية.',
-    };
-  }
-
-  // Scheduled trips (how-to)
-  if (/(المشاوير المجدوله|رحلات مجدوله|كيف اجدول|شرح الجدوله|حجز مسبق)/.test(normText)) {
-    return {
-      title: 'المشاوير المجدولة',
-      replyText:
-        audience === 'guest'
-          ? 'تتيح ميزة «المشاوير المجدولة» حجز رحلات مستقبلية مع تذكير تلقائي بعد تسجيل الدخول.'
-          : `تجد مواعيدك المستقبلية في قسم «المشاوير المجدولة».${offlineSuffix}`,
-      bullets: [
-        'الصلاحية: راكب / سائق · يتطلب إنترنت وتأكيداً صريحاً عند الإنشاء أو التعديل.',
-        'تتحول الرحلة المجدولة إلى مشوار نشط عند حلول موعدها.',
-      ],
-      groundedSourceNote: audience === 'guest' ? 'يتطلب تسجيل الدخول.' : 'دليل المشاوير المجدولة في «على وين».',
-    };
-  }
-
-  // Maps & live driver availability (how-to)
-  if (/(كيف استخدم الخريطه|شرح الخريطه|خريطه عدن|كيف اعرف السائقين|وين الخريطه|اين الخريطه)/.test(normText)) {
-    return {
-      title: 'خريطة عدن وتوفر السائقين',
-      replyText: `من قسم «خريطة عدن» تستعرض المديريات وموقعك عبر GPS وتختار الانطلاق والوجهة، ومن «خريطة الباصات» تتابع السائقين المعتمدين.${offlineSuffix}`,
-      bullets: [
-        'الصلاحية: جميع الأدوار · يُعرض التوفر للركاب كأعداد وجاهزية عامة دون بيانات شخصية خاصة.',
-        'المناطق المرجعية: البريقة، التواهي، الشيخ عثمان، العريش، المعلا، المنصورة، خور مكسر، دار سعد.',
-      ],
-      groundedSourceNote: 'استفسار تعليمي — تحديث المواقع الحية يتطلب اتصالاً بالإنترنت.',
-    };
-  }
-
-  // Individual trip booking (how-to)
-  if (/(كيف احجز|كيف اطلب|طريقه الحجز|خطوات الحجز|كيف اسوي رحله|كيف احجز رحله|كيف احجز مشوار|شرح الحجز)/.test(normText)) {
-    return {
-      title: 'الحجز الفردي والرحلات',
-      replyText:
-        audience === 'guest'
-          ? 'لحجز رحلة فردية، سجّل دخولك أولاً ثم استخدم «خريطة عدن» أو اكتب للمساعد منطقتي الانطلاق والوجهة.'
-          : audience === 'passenger'
-          ? `يمكنك حجز رحلة فردية من «خريطة عدن» و«مشاويري»، أو بكتابة «احجز لي من [المنطقة] إلى [المنطقة]».${offlineSuffix}`
-          : 'تنفيذ الحجز الفردي مخصّص لحساب الراكب عبر «خريطة عدن» و«مشاويري»، بينما يمكنك متابعة المعلومات المسموحة لدورك هنا.',
-      bullets: [
-        'يتطلب اتصالاً بالإنترنت وبطاقة تأكيد صريحة تعرض السائق المعتمد والسعر قبل «تأكيد التنفيذ».',
-        'إلغاء الطلب المعلّق يتم أيضاً عبر بطاقة تأكيد صريحة.',
-      ],
-      groundedSourceNote: audience === 'guest' ? 'يتطلب تسجيل الدخول.' : 'بوابة التأكيد الصريحة مفعّلة.',
-    };
-  }
-
-  return null;
+  return formatKnowledgeEntryReply(top.entry, context);
 }

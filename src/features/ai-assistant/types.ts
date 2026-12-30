@@ -15,6 +15,19 @@ export type AssistantScopeRole = 'passenger' | 'driver' | 'admin';
 
 export type AssistantChannel = 'text' | 'voice';
 
+export type DataFreshnessStatus = 'sessionSummary' | 'localCache' | 'liveUnavailable';
+
+export type ConversationFrameMode = 'single' | 'shared' | 'bus';
+
+export interface ConversationFrame {
+  origin?: { id: string; name: string };
+  destination?: { id: string; name: string };
+  mode?: ConversationFrameMode;
+  passengersCount?: number;
+  timeWindow?: string;
+  lastTopicId?: string;
+}
+
 export interface PassengerZoneAvailability {
   areaId: string;
   areaName: string;
@@ -241,6 +254,7 @@ export type AssistantIntentId =
   | 'mutate_accept_request'
   | 'mutate_admin_dispatch'
   | 'cross_role_denied'
+  | 'clear_history'
   | 'unknown_or_unavailable';
 
 export interface AssistantSlotState {
@@ -254,6 +268,8 @@ export interface AssistantSlotState {
   targetAvailability?: DriverAvailabilityStatus;
   targetPriceYer?: number;
   lastIntent?: AssistantIntentId;
+  lastTopicId?: string;
+  frame?: ConversationFrame;
   awaitingSlot?: 'origin' | 'destination' | 'price' | 'availability' | 'trip_id' | 'request_id';
 }
 
@@ -294,6 +310,7 @@ export interface AssistantMessage {
   cards?: AssistantCard[];
   clarifyingQuestion?: string;
   groundedSourceNote?: string;
+  freshness?: DataFreshnessStatus;
   pendingConfirmation?: PendingConfirmationAction;
   confirmationStatus?: 'pending' | 'confirmed' | 'cancelled' | 'failed';
   createdAt: string;
@@ -315,6 +332,7 @@ export interface AssistantTurnOutput {
   cards?: AssistantCard[];
   clarifyingQuestion?: string;
   groundedSourceNote?: string;
+  freshness?: DataFreshnessStatus;
   nextSlots: AssistantSlotState;
   pendingConfirmation?: PendingConfirmationAction;
 }

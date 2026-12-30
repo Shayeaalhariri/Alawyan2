@@ -34,7 +34,10 @@ import {
   buildAudienceLabelAr,
   buildUnknownFallbackReply,
   buildWelcomeTextAr,
+  formatFreshnessBadgeAr,
   getQuickPromptsForContext,
+  resolveAssistantAudience,
+  searchKnowledgeBase,
 } from './knowledgeBase';
 import type {
   AssistantLiveClientController,
@@ -108,6 +111,7 @@ function createWelcomeMessage(
     isFallbackMode: options?.isFallbackMode ?? false,
   });
 
+  const effectiveIsOnline = options?.isOnline ?? context.isOnline;
   return {
     id: makeMessageId('welcome'),
     sender: 'assistant',
@@ -116,6 +120,7 @@ function createWelcomeMessage(
     text: welcome.text,
     bullets: welcome.bullets,
     groundedSourceNote: welcome.note,
+    freshness: !effectiveIsOnline ? 'liveUnavailable' : 'localCache',
     createdAt: new Date().toISOString(),
   };
 }
@@ -192,7 +197,10 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
 
   const sttAvailable = useMemo(() => isSttSupported(), []);
   const ttsAvailable = useMemo(() => isTtsSupported(), []);
-  const quickPrompts = useMemo(() => getQuickPromptsForContext(liveContext), [liveContext]);
+  const quickPrompts = useMemo(
+    () => getQuickPromptsForContext(liveContext, slots.lastTopicId),
+    [liveContext, slots.lastTopicId]
+  );
   const [liveClientSupported, setLiveClientSupported] = useState<boolean>(false);
   const supportWhatsAppContacts = useMemo(() => resolveSupportWhatsAppContacts(), []);
   const primarySupportContact = useMemo(() => {
@@ -814,6 +822,12 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
           ? `تنبيه نقص البيانات: ${fallbackNote}\n${baseReply}`
           : baseReply;
 
+        const resolvedFreshness = fallbackNote
+          ? 'liveUnavailable'
+          : fallbackReply?.freshness ||
+            output.freshness ||
+            (!effectiveOnline ? 'liveUnavailable' : 'localCache');
+
         const assistantMsg: AssistantMessage = {
           id: makeMessageId('ast'),
           sender: 'assistant',
@@ -826,6 +840,7 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
           groundedSourceNote:
             fallbackNote ||
             (fallbackReply ? fallbackReply.groundedSourceNote : output.groundedSourceNote),
+          freshness: resolvedFreshness,
           pendingConfirmation: safePendingConfirmation,
           confirmationStatus: safePendingConfirmation ? 'pending' : undefined,
           createdAt: new Date().toISOString(),
@@ -833,6 +848,9 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
 
         setMessages((prev) => [...prev, assistantMsg]);
         setSlots(output.nextSlots);
+        if (output.intent === 'clear_history' && /(امسح|حذف|مسح).*(سجل|محادثه)/.test(norm)) {
+          setConfirmClearOpen(true);
+        }
       } catch {
         setMessages((prev) => [
           ...prev,
@@ -842,19 +860,33 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
             channel,
             title: 'تعذر معالجة الرسالة',
             text: 'حدث خطأ محلي أثناء قراءة طلبك. أعد صياغة السؤال باختصار (مثل: «الأسعار من كريتر للمنصورة» أو «احجز لي من المعلا إلى خور مكسر»).',
+            freshness: 'localCache',
             createdAt: new Date().toISOString(),
           },
         ]);
       }
     };
 
-    const pickProposalTool = (): { name: string; args: Record<string, unknown> } | null => {
-      if (!runtime || !runtime.currentUser || !effectiveOnline) return null;
-      const isGuideQuestion =
-        /(كيف|شرح|ما هي|ايش هي|ما هو|ماهو|مزايا|طريقه|دليل|بطاقه تاكيد|بطاقات التاكيد|مسح السجل|اوفلاين|دون انترنت|بدون انترنت|indexeddb|توثيق)/.test(
+    const isGuideOrKnowledgeQuery = (): boolean => {
+      if (
+        /(كيف|شرح|ما هي|ايش هي|ما هو|ماهو|ماذا تعرف|ما تعرف|ايش تعرف|وش تعرف|ما صلاحياتي|ايش صلاحياتي|وش صلاحياتي|صلاحياتي|مزايا|طريقه|دليل|بطاقه تاكيد|بطاقات التاكيد|مسح السجل|امسح السجل|حذف السجل|اوفلاين|دون انترنت|بدون انترنت|بدون نت|دون نت|indexeddb|توثيق|تقديم كسائق|انضمام كسائق|شروط السائق|المستندات المطلوبه|الاوراق المطلوبه|حاله التوثيق|والعوده|والرجعه|موضوع جديد|ابدا من جديد|مقعدين|راكبين|كم يصير|بكم يصير)/.test(
+          norm
+        )
+      ) {
+        return true;
+      }
+      const hasExplicitAction =
+        /(احجز لي|احجز مقعد|الغاء|الغي|كنسل|خليني متاح|خليني مشغول|خليني غير متصل|عدل سعري|غير سعري|اقبل الطلب|ارفض الطلب|علم الاشعارات)/.test(
           norm
         );
-      if (isGuideQuestion) return null;
+      if (hasExplicitAction) return false;
+      const kbHits = searchKnowledgeBase(norm, resolveAssistantAudience(liveContext), normalizeAssistantInput);
+      return Boolean(kbHits[0] && kbHits[0].score >= 68);
+    };
+
+    const pickProposalTool = (): { name: string; args: Record<string, unknown> } | null => {
+      if (!runtime || !runtime.currentUser || !effectiveOnline) return null;
+      if (isGuideOrKnowledgeQuery()) return null;
 
       if (/(علم|تعليم|اقرا|قراءه).*(اشعار|اشعارات|التنبيهات)/.test(norm)) {
         return { name: 'propose_mark_notifications_read', args: { all: true } };
@@ -1017,11 +1049,7 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
 
     const pickReadTool = (): { name: string; args: Record<string, unknown> } | null => {
       if (!runtime || !runtime.currentUser) return null;
-      const isGuideQuestion =
-        /(كيف|شرح|ما هي|ايش هي|ما هو|ماهو|مزايا|طريقه|دليل|بطاقه تاكيد|بطاقات التاكيد|مسح السجل|اوفلاين|دون انترنت|بدون انترنت|indexeddb|توثيق)/.test(
-          norm
-        );
-      if (isGuideQuestion) return null;
+      if (isGuideOrKnowledgeQuery()) return null;
       if (/(شكاوي|شكوى|شكوتي|بلاغ)/.test(norm)) {
         return { name: 'get_my_complaints', args: {} };
       }
@@ -1080,7 +1108,7 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
               : readToolMatch.name === 'get_platform_summary'
               ? `ملخص التشغيل الحي: ${String(res.summaryForModel.approvedDrivers ?? 0)} سائق معتمد (${String(res.summaryForModel.availableDrivers ?? 0)} متاح)، ${String(res.summaryForModel.activeTrips ?? 0)} رحلة نشطة، ${String(res.summaryForModel.openRequests ?? 0)} طلب مفتوح.`
               : readToolMatch.name === 'get_areas_and_routes'
-              ? 'تم التحقق من الخادم: لا توجد خطوط أو مقاعد مشتركة متاحة حالياً ضمن هذه القراءة، ولا أفترض توفر باص غير مسجّل. يمكنك فتح «خريطة الباصات» أو طلب مشوار فردي.'
+              ? 'باص / مقعد مشترك الآن: تم التحقق من الخادم ولا توجد خطوط أو مقاعد مشتركة متاحة حالياً ضمن هذه القراءة (لا أفترض توفر باص غير مسجّل). يمكنك فتح «خريطة الباصات» أو طلب «مشوار فردي» أو طرح «استفسار تعليمي».'
               : 'تم التحقق من الخادم: لا توجد سجلات مطابقة متاحة حالياً ضمن نطاق حسابك.';
 
           setMessages((prev) => [
@@ -1089,7 +1117,10 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
               id: makeMessageId('ast_tool'),
               sender: 'assistant',
               channel,
-              title: 'بيانات مباشرة من «على وين»',
+              title:
+                readToolMatch.name === 'get_areas_and_routes'
+                  ? 'قراءة حية — باص / مقعد مشترك الآن'
+                  : 'بيانات مباشرة من «على وين»',
               text: cardsText,
               cards: res.cards,
               groundedSourceNote: res.groundedSourceNote,
@@ -1364,25 +1395,25 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
           </div>
           <div className="min-w-0">
             <h2 className="font-display truncate text-sm font-bold">مساعد «على وين»</h2>
-            <p className="flex items-center gap-1.5 text-[11px] text-teal-100">
-              <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
-              <span className="truncate">{contextScopeLabelArabic(liveContext)}</span>
-              {!effectiveOnline && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span className="inline-flex shrink-0 items-center gap-0.5 text-amber-200">
-                    <WifiOff className="h-3 w-3" />
-                    <span>غير متصل</span>
-                  </span>
-                </>
-              )}
-              {effectiveOnline && isFallbackMode && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span className="shrink-0 text-teal-200">وضع بديل</span>
-                </>
-              )}
-            </p>
+            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px]">
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-white/15 px-1.5 py-0.5 font-medium text-white">
+                <ShieldCheck className="h-3 w-3 shrink-0" />
+                <span>نطاق: {contextScopeLabelArabic(liveContext)}</span>
+              </span>
+              {!effectiveOnline ? (
+                <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-amber-500/25 px-1.5 py-0.5 font-medium text-amber-100">
+                  <WifiOff className="h-3 w-3 shrink-0" />
+                  <span>غير متصل</span>
+                </span>
+              ) : isFallbackMode ? (
+                <span
+                  title="المسار الأساسي: الكتابة والإملاء الصوتي والأدوات المحلية دون بث صوتي مباشر"
+                  className="inline-flex shrink-0 items-center rounded-md bg-teal-950/40 px-1.5 py-0.5 font-medium text-teal-100"
+                >
+                  كتابة وأدوات محلية
+                </span>
+              ) : null}
+            </div>
           </div>
         </div>
 
@@ -1682,10 +1713,23 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
                     </div>
                   )}
 
-                  {msg.groundedSourceNote && !isUser && (
-                    <p className="mt-2 border-t border-slate-100 pt-1.5 text-[10px] text-slate-500 dark:border-slate-700 dark:text-slate-400">
-                      {msg.groundedSourceNote}
-                    </p>
+                  {!isUser && (msg.groundedSourceNote || msg.freshness) && (
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5 border-t border-slate-100 pt-1.5 text-[10px] text-slate-500 dark:border-slate-700 dark:text-slate-400">
+                      {msg.groundedSourceNote && <span>{msg.groundedSourceNote}</span>}
+                      {msg.freshness && (
+                        <span
+                          className={`inline-flex shrink-0 items-center rounded px-1.5 py-0.5 font-medium ${
+                            msg.freshness === 'liveUnavailable'
+                              ? 'bg-amber-50 text-amber-800 dark:bg-amber-950/50 dark:text-amber-200'
+                              : msg.freshness === 'sessionSummary'
+                              ? 'bg-slate-100 text-slate-700 dark:bg-slate-700/70 dark:text-slate-200'
+                              : 'bg-teal-50 text-teal-800 dark:bg-teal-950/50 dark:text-teal-200'
+                          }`}
+                        >
+                          {formatFreshnessBadgeAr(msg.freshness).label}
+                        </span>
+                      )}
+                    </div>
                   )}
 
                   {!isUser && ttsAvailable && (
