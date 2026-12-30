@@ -15,9 +15,9 @@ const app = initializeApp(firebaseConfig);
 export const db = initializeFirestore(
   app,
   {
-    // Prefer standard WebChannel streaming and auto-fall back to shorter long-polling
-    // only when proxies/iframes block streaming, avoiding premature hanging-GET drops.
-    experimentalAutoDetectLongPolling: true,
+    // Force reliable HTTP long-polling with shorter timeout so proxied/iframe/restricted
+    // networks do not drop the initial WebChannel stream with [code=unavailable].
+    experimentalForceLongPolling: true,
     experimentalLongPollingOptions: {
       timeoutSeconds: 20,
     },
@@ -100,6 +100,16 @@ export async function testConnection(): Promise<boolean> {
     await getDocFromServer(doc(db, 'test', 'connection'));
     return true;
   } catch (error) {
+    const code =
+      typeof error === 'object' && error !== null && 'code' in error
+        ? String((error as { code?: unknown }).code ?? '').toLowerCase()
+        : '';
+    if (code === 'permission-denied') {
+      return true;
+    }
+    if (code === 'unavailable' || code === 'deadline-exceeded') {
+      return false;
+    }
     if (error instanceof Error) {
       const msg = error.message.toLowerCase();
       // Permission denied confirms the Firestore server responded
@@ -116,7 +126,7 @@ export async function testConnection(): Promise<boolean> {
         return false;
       }
     }
-    return navigator.onLine;
+    return typeof navigator !== 'undefined' ? navigator.onLine : true;
   }
 }
 

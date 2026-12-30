@@ -30,6 +30,12 @@ import {
   normalizeAssistantInput,
   processAssistantTurn,
 } from './intentPipeline';
+import {
+  buildAudienceLabelAr,
+  buildUnknownFallbackReply,
+  buildWelcomeTextAr,
+  getQuickPromptsForContext,
+} from './knowledgeBase';
 import type {
   AssistantLiveClientController,
   AssistantLiveConnectionState,
@@ -86,36 +92,30 @@ type AssistantViewMode = 'chat' | 'live';
 const ACTION_TIMEOUT_MS = 10000;
 
 function contextScopeLabelArabic(context: ScopedAssistantContext): string {
-  if (context.role === 'admin') {
-    return context.actorRole === 'super_admin' ? 'مدير النظام' : 'مشرف مصرّح';
-  }
-  if (context.role === 'driver') {
-    return 'السائق';
-  }
-  return context.isAuthenticated ? 'الراكب' : 'زائر';
+  return buildAudienceLabelAr(context);
 }
 
 function makeMessageId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
 }
 
-function createWelcomeMessage(context: ScopedAssistantContext): AssistantMessage {
-  const scopeText =
-    context.role === 'passenger'
-      ? 'أقدر أساعدك في البحث عن السائقين المتاحين، خطوط السير والمقاعد، الأسعار المعتمدة، ومتابعة رحلاتك وطلباتك.'
-      : context.role === 'driver'
-      ? 'أقدر أساعدك في متابعة حالة التوفر، تعديل تسعيرتك الافتراضية، قبول أو رفض الطلبات، ومتابعة رحلاتك.'
-      : context.actorRole === 'super_admin'
-      ? 'أقدر أعرض لك الإحصائيات التشغيلية وملخص التوجيه المسموح بهما لحساب مدير النظام.'
-      : 'أقدر أعرض لك الإحصائيات وملخص التوجيه المسموح بهما لصلاحيات جلستك فقط.';
+function createWelcomeMessage(
+  context: ScopedAssistantContext,
+  options?: { isOnline?: boolean; isFallbackMode?: boolean }
+): AssistantMessage {
+  const welcome = buildWelcomeTextAr(context, {
+    isOnline: options?.isOnline ?? context.isOnline,
+    isFallbackMode: options?.isFallbackMode ?? false,
+  });
 
   return {
     id: makeMessageId('welcome'),
     sender: 'assistant',
     channel: 'text',
-    title: `مساعد «على وين» · ${contextScopeLabelArabic(context)}`,
-    text: `${scopeText} اكتب سؤالك مباشرة بالأسفل، أو شغّل الجلسة الصوتية اختيارياً من شريط الأدوات.`,
-    groundedSourceNote: 'الإجابات مرتبطة بنطاق حسابك فقط ولا يُنفّذ أي تعديل إلا بعد تأكيدك.',
+    title: welcome.title,
+    text: welcome.text,
+    bullets: welcome.bullets,
+    groundedSourceNote: welcome.note,
     createdAt: new Date().toISOString(),
   };
 }
@@ -141,7 +141,12 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
   const [contextNotice, setContextNotice] = useState<string | null>(null);
 
   const [messages, setMessages] = useState<AssistantMessage[]>(() =>
-    initialSession?.messages ?? [createWelcomeMessage(initialContext)]
+    initialSession?.messages ?? [
+      createWelcomeMessage(initialContext, {
+        isOnline: initialContext.isOnline,
+        isFallbackMode: !getIdToken || !initialContext.isOnline,
+      }),
+    ]
   );
   const [slots, setSlots] = useState<AssistantSlotState>(() => initialSession?.slots ?? {});
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
@@ -187,6 +192,7 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
 
   const sttAvailable = useMemo(() => isSttSupported(), []);
   const ttsAvailable = useMemo(() => isTtsSupported(), []);
+  const quickPrompts = useMemo(() => getQuickPromptsForContext(liveContext), [liveContext]);
   const [liveClientSupported, setLiveClientSupported] = useState<boolean>(false);
   const supportWhatsAppContacts = useMemo(() => resolveSupportWhatsAppContacts(), []);
   const primarySupportContact = useMemo(() => {
@@ -366,8 +372,13 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
     setConfirmClearOpen(false);
     setSlots({});
     clearUserAssistantSession(liveContext.ownerUid, liveContext.role);
-    setMessages([createWelcomeMessage(liveContext)]);
-  }, [liveContext]);
+    setMessages([
+      createWelcomeMessage(liveContext, {
+        isOnline: effectiveOnline,
+        isFallbackMode,
+      }),
+    ]);
+  }, [effectiveOnline, isFallbackMode, liveContext]);
 
   const stopAllVoiceActivity = useCallback(() => {
     sttRef.current?.abort();
@@ -730,8 +741,11 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
     stopAllVoiceActivity,
   ]);
 
-  const handleSend = useCallback(() => {
-    const combined = `${draftText} ${interimText}`.trim();
+  const handleSend = useCallback((overrideText?: string) => {
+    const combined =
+      typeof overrideText === 'string'
+        ? overrideText.trim()
+        : `${draftText} ${interimText}`.trim();
     if (!combined) return;
 
     if (isRecording) {
@@ -739,7 +753,8 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
       setIsRecording(false);
     }
 
-    const channel: AssistantChannel = lastInputChannel === 'voice' ? 'voice' : 'text';
+    const channel: AssistantChannel =
+      typeof overrideText === 'string' ? 'text' : lastInputChannel === 'voice' ? 'voice' : 'text';
     const userMsg: AssistantMessage = {
       id: makeMessageId('usr'),
       sender: 'user',
@@ -786,11 +801,14 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
           (liveServerAvailable === false || !effectiveOnline) &&
           !output.clarifyingQuestion;
 
-        const baseReply = isStaticLimitFallback
-          ? !effectiveOnline
-            ? 'أنت غير متصل بالإنترنت حالياً ولا يمكن التحقق من البيانات المباشرة أو تخمين أي معلومة. يمكنك حالياً عرض ما هو محمّل في جلستك فقط أو إعادة المحاولة عند عودة الاتصال.'
-            : 'خدمة الذكاء الصوتي المباشر غير متاحة على هذه الاستضافة الساكنة، ولا تتوفر لدي إجابة مؤكدة لهذا السؤال بصيغته الحالية دون تخمين. يمكنك حالياً السؤال عن: السائقين المتاحين، التسعيرة الرسمية بين منطقتين، خطوط السير، رحلاتك، طلباتك، أو طلب حجز رحلة (مثال: «احجز لي من كريتر إلى المنصورة»).'
-          : output.replyText;
+        const fallbackReply = isStaticLimitFallback
+          ? buildUnknownFallbackReply(liveContext, {
+              isOnline: effectiveOnline,
+              isFallbackMode: liveServerAvailable === false || isFallbackMode,
+            })
+          : null;
+
+        const baseReply = fallbackReply ? fallbackReply.replyText : output.replyText;
 
         const replyText = fallbackNote
           ? `تنبيه نقص البيانات: ${fallbackNote}\n${baseReply}`
@@ -800,16 +818,14 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
           id: makeMessageId('ast'),
           sender: 'assistant',
           channel,
-          title: isStaticLimitFallback
-            ? !effectiveOnline
-              ? 'تعذّر التحقق دون اتصال'
-              : 'وضع المساعد المحلي (دون تخمين)'
-            : output.title,
+          title: fallbackReply ? fallbackReply.title : output.title,
           text: replyText,
-          bullets: output.bullets,
+          bullets: fallbackReply ? fallbackReply.bullets : output.bullets,
           cards: output.cards,
           clarifyingQuestion: output.clarifyingQuestion,
-          groundedSourceNote: fallbackNote || output.groundedSourceNote,
+          groundedSourceNote:
+            fallbackNote ||
+            (fallbackReply ? fallbackReply.groundedSourceNote : output.groundedSourceNote),
           pendingConfirmation: safePendingConfirmation,
           confirmationStatus: safePendingConfirmation ? 'pending' : undefined,
           createdAt: new Date().toISOString(),
@@ -834,6 +850,11 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
 
     const pickProposalTool = (): { name: string; args: Record<string, unknown> } | null => {
       if (!runtime || !runtime.currentUser || !effectiveOnline) return null;
+      const isGuideQuestion =
+        /(كيف|شرح|ما هي|ايش هي|ما هو|ماهو|مزايا|طريقه|دليل|بطاقه تاكيد|بطاقات التاكيد|مسح السجل|اوفلاين|دون انترنت|بدون انترنت|indexeddb|توثيق)/.test(
+          norm
+        );
+      if (isGuideQuestion) return null;
 
       if (/(علم|تعليم|اقرا|قراءه).*(اشعار|اشعارات|التنبيهات)/.test(norm)) {
         return { name: 'propose_mark_notifications_read', args: { all: true } };
@@ -995,7 +1016,12 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
     }
 
     const pickReadTool = (): { name: string; args: Record<string, unknown> } | null => {
-      if (!runtime) return null;
+      if (!runtime || !runtime.currentUser) return null;
+      const isGuideQuestion =
+        /(كيف|شرح|ما هي|ايش هي|ما هو|ماهو|مزايا|طريقه|دليل|بطاقه تاكيد|بطاقات التاكيد|مسح السجل|اوفلاين|دون انترنت|بدون انترنت|indexeddb|توثيق)/.test(
+          norm
+        );
+      if (isGuideQuestion) return null;
       if (/(شكاوي|شكوى|شكوتي|بلاغ)/.test(norm)) {
         return { name: 'get_my_complaints', args: {} };
       }
@@ -1005,7 +1031,7 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
       if (/(مجدول|مواعيد|موعد|جدول)/.test(norm)) {
         return { name: 'get_my_schedules', args: {} };
       }
-      if (/(خطوط|خط سير|مسار|مشترك|مقعد|مقاعد|مناطق)/.test(norm)) {
+      if (/(خطوط|خط سير|خط\b|مسار|مشترك|مقعد|مقاعد|مناطق|باص|باصات|فاص)/.test(norm)) {
         return { name: 'get_areas_and_routes', args: {} };
       }
       if (/(احصائيات|ملخص النظام|تقرير اداري)/.test(norm)) {
@@ -1028,7 +1054,7 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
         setInterimText('');
         setLastInputChannel('text');
         runLocalTurn(
-          'أنت غير متصل بالإنترنت حالياً، لذلك تعذّر جلب البيانات المباشرة من Firebase ولن يتم تخمين أي معلومة.'
+          'أنت غير متصل بالإنترنت حالياً، لذلك تعذّر إجراء قراءة لحظية من Firebase — لن يتم تخمين أي معلومة.'
         );
         return;
       }
@@ -1050,10 +1076,12 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
           }
           const cardsText =
             res.cards.length > 0
-              ? `تم جلب ${res.cards.length} سجل حقيقي وفق صلاحيات حسابك:`
+              ? `قراءة مباشرة من «على وين» (${res.cards.length} سجل حقيقي وفق صلاحيات حسابك):`
               : readToolMatch.name === 'get_platform_summary'
               ? `ملخص التشغيل الحي: ${String(res.summaryForModel.approvedDrivers ?? 0)} سائق معتمد (${String(res.summaryForModel.availableDrivers ?? 0)} متاح)، ${String(res.summaryForModel.activeTrips ?? 0)} رحلة نشطة، ${String(res.summaryForModel.openRequests ?? 0)} طلب مفتوح.`
-              : 'لا توجد سجلات مطابقة متاحة حالياً ضمن نطاق حسابك.';
+              : readToolMatch.name === 'get_areas_and_routes'
+              ? 'تم التحقق من الخادم: لا توجد خطوط أو مقاعد مشتركة متاحة حالياً ضمن هذه القراءة، ولا أفترض توفر باص غير مسجّل. يمكنك فتح «خريطة الباصات» أو طلب مشوار فردي.'
+              : 'تم التحقق من الخادم: لا توجد سجلات مطابقة متاحة حالياً ضمن نطاق حسابك.';
 
           setMessages((prev) => [
             ...prev,
@@ -1070,7 +1098,7 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
           ]);
         })
         .catch(() => {
-          runLocalTurn('تعذر الوصول إلى Firebase حالياً لجلب البيانات المباشرة — المعروض أدناه يقتصر على ما هو محمّل في جلستك فقط.');
+          runLocalTurn('تعذر الوصول إلى Firebase حالياً لجلب قراءة لحظية — المعروض أدناه يقتصر على ملخص جلستك فقط.');
         })
         .finally(() => {
           setIsFetchingCards(false);
@@ -1433,7 +1461,7 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
       {/* Inline clear/delete chat confirmation (no window.confirm) */}
       {confirmClearOpen && (
         <div className="flex items-center justify-between gap-2 border-b border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-900 dark:border-rose-800/80 dark:bg-rose-950/40 dark:text-rose-200">
-          <span className="font-medium">هل تريد مسح سجل هذه الجلسة بالكامل؟</span>
+          <span className="font-medium">مسح سجل هذه الجلسة المحلية فقط؟ (لن تتأثر رحلاتك أو حسابك)</span>
           <div className="flex shrink-0 items-center gap-1.5">
             <button
               type="button"
@@ -1699,6 +1727,24 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
 
       {/* Primary Text Input Area (prominent & clear) */}
       <footer className="pb-safe border-t border-slate-200 bg-white p-2.5 dark:border-slate-700/80 dark:bg-slate-900">
+        {viewMode === 'chat' && !isRecording && quickPrompts.length > 0 && (
+          <div
+            aria-label="أسئلة سريعة مقترحة"
+            className="mb-2 flex items-center gap-1.5 overflow-x-auto pb-0.5"
+          >
+            {quickPrompts.map((chip) => (
+              <button
+                key={chip.id}
+                type="button"
+                disabled={isFetchingCards || Boolean(busyActionId)}
+                onClick={() => handleSend(chip.prompt)}
+                className="min-h-[32px] shrink-0 rounded-full border border-teal-200 bg-teal-50/80 px-3 text-[11px] font-medium text-teal-900 transition hover:bg-teal-100 disabled:opacity-50 dark:border-teal-800/80 dark:bg-teal-950/50 dark:text-teal-200 dark:hover:bg-teal-900/60 whitespace-nowrap"
+              >
+                {chip.label}
+              </button>
+            ))}
+          </div>
+        )}
         {viewMode === 'chat' && interimText && (
           <p className="mb-1.5 rounded-lg bg-teal-50 px-2.5 py-1.5 text-xs text-teal-900 dark:bg-teal-900/30 dark:text-teal-200">
             جارٍ الاستماع: {interimText}
@@ -1719,11 +1765,13 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
               }
             }}
             placeholder={
-              isLiveActive
+              !effectiveOnline
+                ? 'غير متصل — اسأل عن البيانات المحمّلة أو اكتب «مساعدة»...'
+                : isLiveActive
                 ? 'اكتب رسالتك داخل نفس الجلسة المباشرة...'
                 : isFallbackMode
-                ? 'اكتب سؤالك أو استخدم زر الإملاء الصوتي...'
-                : 'اكتب سؤالك أو طلبك هنا...'
+                ? 'اكتب سؤالك أو طلبك (أو استخدم الإملاء الصوتي)...'
+                : 'اكتب سؤالك أو طلبك (لا يُنفّذ تعديل دون تأكيد)...'
             }
             className="max-h-24 min-h-[44px] flex-1 resize-none rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-2.5 text-sm text-slate-900 focus:border-teal-600 focus:bg-white focus:outline-none dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100"
           />
@@ -1750,7 +1798,7 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
 
           <button
             type="button"
-            onClick={handleSend}
+            onClick={() => handleSend()}
             disabled={!draftText.trim() && !interimText.trim()}
             aria-label="إرسال الرسالة"
             className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-xl bg-teal-800 text-white transition hover:bg-teal-700 disabled:cursor-not-allowed disabled:opacity-50"

@@ -1,4 +1,11 @@
 import type { DriverAvailabilityStatus, VehicleType } from '../../types';
+import {
+  buildRoleHelpReply,
+  buildSafeDisambiguationReply,
+  buildUnknownFallbackReply,
+  matchAppGuideTopic,
+  resolveAssistantAudience,
+} from './knowledgeBase';
 import type {
   AdminScopedContext,
   AssistantChannel,
@@ -59,6 +66,11 @@ const DEFAULT_ADEN_AREA_ALIASES: AdenAreaAlias[] = [
     canonicalName: 'البريقة',
     aliases: ['البريقه', 'بريقه', 'البريقة', 'buraiqa', 'buraika', 'al buraiqa', 'انماء', 'الشعب'],
   },
+  {
+    areaId: 'al_areesh',
+    canonicalName: 'العريش',
+    aliases: ['العريش', 'عريش', 'الاريش', 'al areesh', 'alareesh', 'areesh', 'el areesh'],
+  },
 ];
 
 function createActionId(prefix: string): string {
@@ -97,6 +109,13 @@ export function normalizeAssistantInput(raw: string): string {
     .replace(/\bدارسعد\b/g, 'دار سعد')
     .replace(/\bتوك توك\b/g, 'توكتوك')
     .replace(/\bتكتك\b/g, 'توكتوك')
+    .replace(/\bفاصات\b/g, 'باصات')
+    .replace(/\bفاص\b/g, 'باص')
+    .replace(/\bدحين\b/g, 'الان')
+    .replace(/\bذحين\b/g, 'الان')
+    .replace(/\bهالحين\b/g, 'الان')
+    .replace(/\bحاليا\b/g, 'الان')
+    .replace(/\bفين\b/g, 'وين')
     .replace(/\bباجب\b/g, 'بكم')
     .replace(/\bكم حق\b/g, 'بكم')
     .replace(/\bوش\b/g, 'ايش')
@@ -104,8 +123,10 @@ export function normalizeAssistantInput(raw: string): string {
     .replace(/\bبغيت\b/g, 'اريد')
     .replace(/\bابغا\b/g, 'اريد')
     .replace(/\bابغي\b/g, 'اريد')
+    .replace(/\bابغى\b/g, 'اريد')
     .replace(/\bشتي\b/g, 'اريد')
     .replace(/\bاشتي\b/g, 'اريد')
+    .replace(/\bعايز\b/g, 'اريد')
     .replace(/\bعيز\b/g, 'اريد')
     .replace(/\bالوو\b/g, 'مرحبا')
     .replace(/\bالو\b/g, 'مرحبا')
@@ -115,6 +136,7 @@ export function normalizeAssistantInput(raw: string): string {
     .replace(/\bonline\b/g, 'متاح')
     .replace(/\bavailable\b/g, 'متاح')
     .replace(/\bbusy\b/g, 'مشغول')
+    .replace(/\bnow\b/g, 'الان')
     .replace(/\bprice\b/g, 'سعر')
     .replace(/\bfare\b/g, 'سعر')
     .replace(/\bcost\b/g, 'سعر')
@@ -129,7 +151,10 @@ export function normalizeAssistantInput(raw: string): string {
     .replace(/\bdrivers\b/g, 'سائقين')
     .replace(/\bdriver\b/g, 'سائق')
     .replace(/\bhelp\b/g, 'مساعده')
-    .replace(/(?:^|\s)ل(كريتر|المعلا|التواهي|خور مكسر|المنصوره|المنصورة|الشيخ عثمان|دار سعد|البريقه|البريقة)(?=\s|$)/g, ' الي $1');
+    .replace(
+      /(?:^|\s)ل(كريتر|المعلا|التواهي|خور مكسر|المنصوره|المنصورة|الشيخ عثمان|دار سعد|البريقه|البريقة|العريش|عريش)(?=\s|$)/g,
+      ' الي $1'
+    );
 
   // Collapse repeated spaces
   return text.replace(/\s+/g, ' ').trim();
@@ -379,6 +404,37 @@ function isCrossRoleViolation(
     /(ارباح|دخل|كشف|ملخص)\s*(السائقين|سائق اخر|باقي السائقين|كل السائقين|التطبيق|المنصه|الشركه)/,
   ]);
 
+  const asksForDriverControls = containsAny(normText, [
+    /(خليني|اجعلني|خلي|حول|غير|عدل|حدث)\s*(حالتي|حاله التوفر|متاح|مشغول|غير متصل)/,
+    /(غير|عدل|حدث|ارفع|خفض)\s*(سعري|تسعيرتي|السعر الافتراضي)/,
+    /(اقبل|ارفض|قبول|رفض)\s*(الطلب|طلب الركاب|طلب المشوار)/,
+  ]);
+
+  const asksForPersonalAccountData = containsAny(normText, [
+    /(احجز|حجز|الغاء|الغي|كنسل|طلباتي|طلبي|رحلاتي|رحلتي|اشعاراتي|محادثاتي|رسائلي|شكاوي|شكوتي|خليني متاح|عدّل سعري|عدل سعري|اقبل الطلب|ارفض الطلب)/,
+  ]);
+
+  const isHowToQuestion = containsAny(normText, [
+    /(كيف|شرح|ما هي|ايش هي|ماهو|ما هو|وين|اين|مزايا|طريقه|دليل)/,
+  ]);
+
+  if (!context.isAuthenticated) {
+    if (asksForPrivatePii || asksForAdminControlsOrStats || asksForDriverControls) {
+      return {
+        denied: true,
+        reason:
+          'عذراً، هذه الميزة أو البيانات تتطلب تسجيل الدخول بحساب مصرّح به. يمكنك حالياً تصفح شرح مزايا «على وين» بحرية ثم تسجيل الدخول للوصول إلى الأدوات.',
+      };
+    }
+    if (asksForPersonalAccountData && !isHowToQuestion) {
+      return {
+        denied: true,
+        reason:
+          'أنت تتصفح حالياً كزائر. لتنفيذ حجز فردي أو مقعد مشترك أو فتح المحادثات والإشعارات والشكاوى ومتابعة رحلاتك، سجّل دخولك أولاً إلى حسابك.',
+      };
+    }
+  }
+
   if (context.role === 'passenger') {
     if (asksForPrivatePii) {
       return {
@@ -391,7 +447,14 @@ function isCrossRoleViolation(
       return {
         denied: true,
         reason:
-          'عذراً، هذه البيانات أو الإحصائيات الإدارية مخصّصة لحسابات الإدارة فقط وغير متاحة ضمن نطاق حساب الراكب.',
+          'عذراً، هذه الملخصات أو الإجراءات الإدارية غير متاحة ضمن نطاق حساب الراكب.',
+      };
+    }
+    if (asksForDriverControls) {
+      return {
+        denied: true,
+        reason:
+          'عذراً، تعديل حالة التوفر أو تسعيرة السائق أو قبول ورفض الطلبات متاح لحساب السائق فقط وليس لحساب الراكب.',
       };
     }
   }
@@ -417,51 +480,14 @@ function isCrossRoleViolation(
 }
 
 function buildRoleHelp(context: ScopedAssistantContext): AssistantTurnOutput {
-  if (context.role === 'passenger') {
-    return {
-      intent: 'help',
-      title: 'مساعد «على وين» — نطاق الراكب',
-      replyText: 'أقدر أساعدك بالمعلومات المتاحة داخل حسابك كراكب وبالتسعيرة الرسمية المنشورة فقط.',
-      bullets: [
-        'الاستفسار عن السعر الرسمي بين منطقتين (مثال: كم السعر من كريتر إلى المنصورة؟)',
-        'معرفة توفر السائقين كأعداد عامة حسب المنطقة (بدون بيانات شخصية)',
-        'عرض رحلاتك الحالية أو السابقة وحالة طلباتك',
-        'تجهيز طلب حجز أو إلغاء رحلة مع تأكيدك الصريح قبل التنفيذ',
-      ],
-      groundedSourceNote: 'النطاق النشط: الراكب (بياناتك + التسعيرة المنشورة + إحصاءات المناطق العامة).',
-      nextSlots: {},
-    };
-  }
-
-  if (context.role === 'driver') {
-    return {
-      intent: 'help',
-      title: 'مساعد «على وين» — نطاق السائق',
-      replyText: 'أقدر أساعدك بإدارة بياناتك وطلباتك الشخصية فقط داخل حساب السائق.',
-      bullets: [
-        'معرفة حالة التوفر وساعات العمل المسجلة لك',
-        'عرض تسعيرتك الافتراضية أو تجهيز طلب تعديلها بعد تأكيدك',
-        'متابعة طلباتك المسندة والطلبات المفتوحة المتاحة لك',
-        'ملخص رحلاتك وإجمالي الأجور المسجلة لك فقط',
-      ],
-      groundedSourceNote: 'النطاق النشط: السائق (سجلك الشخصي فقط بدون بيانات السائقين الآخرين).',
-      nextSlots: {},
-    };
-  }
-
+  const guide = buildRoleHelpReply(context);
   return {
     intent: 'help',
-    title: 'مساعد «على وين» — نطاق الإدارة',
-    replyText: 'أقدر أعرض لك الإحصائيات التشغيلية وملخص التوجيه المسموح بهما لصلاحيات جلستك الحالية.',
-    bullets: [
-      'إحصائيات السائقين (المعتمدين، المتاحين، وطلبات المراجعة)',
-      'عدد الرحلات النشطة والمكتملة والطلبات المفتوحة',
-      'ملخص طلبات التوجيه المعلقة وتجهيز إجراء توجيه بعد تأكيدك الصريح',
-    ],
-    groundedSourceNote:
-      context.actorRole === 'super_admin'
-        ? 'النطاق النشط: مدير النظام (Super Admin).'
-        : 'النطاق النشط: مشرف بصلاحيات محدودة وفق الجلسة.',
+    title: guide.title,
+    replyText: guide.replyText,
+    bullets: guide.bullets,
+    clarifyingQuestion: guide.clarifyingQuestion,
+    groundedSourceNote: guide.groundedSourceNote,
     nextSlots: {},
   };
 }
@@ -586,10 +612,10 @@ function handleZoneAvailability(
       intent: 'zone_availability',
       title: 'توفر السائقين غير متاح حالياً',
       replyText:
-        'بيانات توفر السائقين حسب المنطقة غير محملة حالياً في جلستك، لذلك لا أستطيع تأكيد العدد المتاح الآن.',
+        'بيانات توفر السائقين حسب المنطقة غير محملة حالياً في جلستك (القراءة اللحظية غير متوفرة حالياً)، لذلك لا أستطيع تأكيد العدد المتاح الآن.',
       groundedSourceNote: context.isOnline
-        ? 'المصدر: ملخص المناطق (غير محمل).'
-        : 'أنت غير متصل بالإنترنت حالياً.',
+        ? 'المصدر: ملخص المناطق (غير محمل في الجلسة).'
+        : 'أنت غير متصل بالإنترنت حالياً — لا تتوفر قراءة لحظية.',
       nextSlots: slots,
     };
   }
@@ -597,6 +623,9 @@ function handleZoneAvailability(
   const zone = context.zoneAvailability;
   const targetName = slots.originAreaName || slots.destinationAreaName;
   const targetId = slots.originAreaId || slots.destinationAreaId;
+  const sourceDisclosure = context.isOnline
+    ? 'مصدر الأرقام: ملخص الجلسة المحمّل (وليس تتبعاً لحظياً للباصات في الشارع).'
+    : 'مصدر الأرقام: آخر ملخص محفوظ في جلستك (غير متصل — ليست قراءة لحظية).';
 
   if (targetName) {
     const normTarget = normalizeAssistantInput(targetName);
@@ -608,17 +637,17 @@ function handleZoneAvailability(
     if (!matched) {
       return {
         intent: 'zone_availability',
-        title: `توفر السائقين في ${targetName}`,
-        replyText: `لا يوجد سائقون متصلون مسجلون حالياً في منطقة ${targetName}. إجمالي السائقين المتاحين في عموم عدن الآن: ${zone.totalAvailable}.`,
-        groundedSourceNote: 'أعداد عامة مجمعة فقط دون أي بيانات شخصية للسائقين.',
+        title: `ملخص توفر السائقين في ${targetName}`,
+        replyText: `حسب ملخص الجلسة المحمّل: لا يوجد سائقون متصلون مسجلون في منطقة ${targetName}. إجمالي المتاحين في عموم عدن ضمن الملخص: ${zone.totalAvailable}.`,
+        groundedSourceNote: `${sourceDisclosure} أعداد عامة مجمعة بدون بيانات شخصية.`,
         nextSlots: { ...slots, lastIntent: 'zone_availability', awaitingSlot: undefined },
       };
     }
 
     return {
       intent: 'zone_availability',
-      title: `توفر السائقين في ${matched.areaName}`,
-      replyText: `الأعداد العامة الحالية في منطقة ${matched.areaName}:`,
+      title: `ملخص توفر السائقين في ${matched.areaName}`,
+      replyText: `الأعداد العامة في منطقة ${matched.areaName} حسب ملخص الجلسة المحمّل:`,
       bullets: [
         `متاحون الآن: ${matched.availableCount}`,
         `مشغولون حالياً: ${matched.busyCount}`,
@@ -908,10 +937,7 @@ function handleAdminStats(
     title: 'الإحصائيات التشغيلية للنظام',
     replyText: 'هذه الأرقام مستخرجة مباشرة من السياق المصرح به لجلستك الحالية:',
     bullets,
-    groundedSourceNote:
-      context.actorRole === 'super_admin'
-        ? 'الصلاحية: مدير النظام (Super Admin).'
-        : 'الصلاحية: مشرف وفق الصلاحيات المعتمدة في الجلسة.',
+    groundedSourceNote: 'الصلاحية: نطاق الإدارة المصرّح به ضمن حدود جلستك الحالية فقط.',
     nextSlots: { ...slots, lastIntent: intent, awaitingSlot: undefined },
   };
 }
@@ -984,7 +1010,8 @@ export function processAssistantTurn(params: {
     if (refId.toLowerCase().startsWith('req_')) nextSlots.targetRequestId = refId;
   }
 
-  // 3) Greetings & Help
+  // 3) Greetings, Help & App Feature Guides (guest / passenger / driver / admin)
+  const audience = resolveAssistantAudience(context);
   if (
     containsAny(norm, [/^(مرحبا|اهلا|السلام عليكم|هلا|سلام|صباح الخير|مساء الخير|هاي|hello|hi)\b/]) &&
     norm.split(' ').length <= 4
@@ -993,23 +1020,41 @@ export function processAssistantTurn(params: {
       intent: 'greeting',
       title: 'أهلاً بك في مساعد «على وين»',
       replyText:
-        context.role === 'passenger'
-          ? 'مرحباً! كيف أساعدك اليوم في التسعيرة الرسمية أو توفر السائقين أو متابعة رحلاتك؟'
-          : context.role === 'driver'
-          ? 'مرحباً كابتن! كيف أساعدك في حالة التوفر أو تسعيرتك أو طلباتك ورحلاتك؟'
-          : 'مرحباً! كيف أساعدك في الإحصائيات التشغيلية أو ملخص التوجيه؟',
+        audience === 'guest'
+          ? 'مرحباً بك! أستطيع تعريفك بمزايا «على وين» (الحجز الفردي، المقاعد المشتركة، الخرائط، التسعيرة، المحادثات، والعمل دون إنترنت). سجّل دخولك للوصول إلى الأدوات الفعلية.'
+          : audience === 'passenger'
+          ? 'مرحباً! كيف أساعدك اليوم في الحجز الفردي، المقاعد المشتركة، التسعيرة المعتمدة، توفر السائقين، رحلاتك، أو الإرشادات؟'
+          : audience === 'driver'
+          ? 'مرحباً كابتن! كيف أساعدك في حالة التوفر، طلبات الركاب والمقاعد المشتركة، تسعيرتك الافتراضية، رحلاتك، أو المحادثات؟'
+          : 'مرحباً! كيف أساعدك في الملخصات التشغيلية وملخص التوجيه المسموح بهما ضمن صلاحيات جلستك؟',
+      groundedSourceNote: context.isOnline
+        ? 'لا يُنفّذ أي تعديل إلا عبر بطاقة تأكيد صريحة.'
+        : 'أنت غير متصل حالياً — العرض يقتصر على البيانات المحمّلة محلياً.',
       nextSlots,
     };
   }
 
   if (
     containsAny(norm, [
-      /(مساعده|ماذا تستطيع|كيف استعمل|كيف احجز|كيف اطلب|كيف استخدم|وش تقدر|ايش تقدر|اوامر|الاوامر|الخدمات المتاحه|دليل|شرح|مين انت|من انت|خيارات|قائمه|menu|commands|options)/,
+      /(مساعده|ماذا تستطيع|كيف استعمل|كيف ابدا|ابدا من وين|كيف استخدم|وش تقدر|ايش تقدر|اوامر|الاوامر|الخدمات المتاحه|دليل|شرح البرنامج|شرح التطبيق|مين انت|من انت|خيارات|قائمه|menu|commands|options|مزايا التطبيق|مزايا البرنامج)/,
     ]) ||
     norm === '?' ||
     rawText.trim() === '؟'
   ) {
     return buildRoleHelp(context);
+  }
+
+  const appGuide = matchAppGuideTopic(norm, context);
+  if (appGuide) {
+    return {
+      intent: 'help',
+      title: appGuide.title,
+      replyText: appGuide.replyText,
+      bullets: appGuide.bullets,
+      clarifyingQuestion: appGuide.clarifyingQuestion,
+      groundedSourceNote: appGuide.groundedSourceNote,
+      nextSlots,
+    };
   }
 
   // 4) Follow-up slot completion routing
@@ -1032,12 +1077,18 @@ export function processAssistantTurn(params: {
     return buildToggleAvailabilityConfirmation(availabilityTarget, nextSlots);
   }
 
-  // 5) Confirmation-Gated Mutations (NEVER executed directly)
-  const wantsBook = containsAny(norm, [
-    /(احجز|حجز|اطلب|طلب رحله|طلب مشوار|عايز سياره|اريد سياره|اريد مشوار|وديني|وصلني|اروح|باقي اروح|المشوار الي|رحله الي|مشوار الي|طريق الي|مسار الي|توصيل الي)/,
-  ]);
+  // 5) Clear 3-way intent separation:
+  //    (a) Live bus / route / shared-seat availability «الآن»
+  //    (b) Individual trip / booking request (explicit or incomplete -> disambiguate)
+  //    (c) Educational / how-to (already handled above by buildRoleHelp / matchAppGuideTopic)
+  const hasNowWord = /\bالان\b/.test(norm);
+  const hasBusOrRouteWord = /(باص|باصات|خط|خطوط|مقعد|مقاعد|مشترك|ميكرو|كوستر)/.test(norm);
+  const hasFareWord = /(بكم|سعر|تسعيره|تكلفه|اجره|كم يطلع|كم ياخذ|كم التوصيل|كم المشوار)/.test(norm);
+  const hasExplicitBookVerb = /(احجز|حجز|اطلب|طلب رحله|طلب مشوار)/.test(norm);
+  const hasSoftRideIntent = /(عايز سياره|اريد سياره|اريد مشوار|اريد توصيله|توصيله|وديني|وصلني|اريد اوصل|اوصل|اروح|باقي اروح|مشوار الي|رحله الي|طريق الي|مسار الي|توصيل الي)/.test(norm);
+  const wantsBook = hasExplicitBookVerb || hasSoftRideIntent;
   const wantsAreaCompareOrList = containsAny(norm, [
-    /(مقارنه|قارن|الفرق بين|فرق بين|المناطق المتاحه|ايش المناطق|وش المناطق|قائمه المناطق|مناطق عدن|المناطق المغطاه|وين توصلو|فين تروحو|الخريطه|مناطق الخدمه)/,
+    /(مقارنه|قارن|الفرق بين|فرق بين|المناطق المتاحه|ايش المناطق|قائمه المناطق|مناطق عدن|المناطق المغطاه|وين توصلو|فين تروحو|الخريطه|مناطق الخدمه)/,
   ]);
   const wantsCancel = containsAny(norm, [/(الغاء|الغي|الغ|كنسل|تراجع عن رحله)/]);
   const wantsUpdatePrice = containsAny(norm, [/(غير|عدل|حدث|ارفع|خفض|خلي|ضبط)\s*(السعر|سعري|التسعيره|الاجره)/]);
@@ -1049,8 +1100,105 @@ export function processAssistantTurn(params: {
   const wantsAcceptReq = containsAny(norm, [/(اقبل|قبول|اعتمد|خذ)\s*(الطلب|طلب|المشوار)/]);
   const wantsAdminDispatch = containsAny(norm, [/(وجه|توجيه|اسند|اسناد)\s*(الطلب|طلب|رحله)/]);
 
+  // (a) Explicit inquiry about bus / shared route / shared seat availability «الآن»
+  // (NOT treated as an individual booking!)
+  if (hasBusOrRouteWord && !hasExplicitBookVerb) {
+    if (audience === 'admin' || audience === 'driver') {
+      const disambig = buildSafeDisambiguationReply({
+        context,
+        originAreaName: origin?.name || nextSlots.originAreaName,
+        destinationAreaName: destination?.name || nextSlots.destinationAreaName,
+        hasNowWord,
+        hasBusWord: true,
+      });
+      return {
+        intent: 'zone_availability',
+        title: disambig.title,
+        replyText: disambig.replyText,
+        bullets: disambig.bullets,
+        clarifyingQuestion: disambig.clarifyingQuestion,
+        groundedSourceNote: disambig.groundedSourceNote,
+        nextSlots: { ...nextSlots, awaitingSlot: undefined },
+      };
+    }
+
+    const routeDesc =
+      origin?.name && destination?.name
+        ? `من ${origin.name} إلى ${destination.name}`
+        : destination?.name
+        ? `إلى ${destination.name}`
+        : origin?.name
+        ? `من ${origin.name}`
+        : '';
+
+    const loadedAreaNote =
+      context.role === 'passenger' && context.availabilityFlags.zonesLoaded
+        ? (() => {
+            const target = destination?.name || origin?.name;
+            if (!target) {
+              return `ملخص الجلسة المحمّل يشير إلى ${context.zoneAvailability.totalAvailable} سائق متاح في عموم عدن (ليست قراءة لحظية لحافلة أو مقعد محدد).`;
+            }
+            const normTarget = normalizeAssistantInput(target);
+            const z = context.zoneAvailability.byArea.find((a) =>
+              normalizeAssistantInput(a.areaName).includes(normTarget)
+            );
+            return z
+              ? `ملخص الجلسة المحمّل لمنطقة ${z.areaName}: ${z.availableCount} سائق متاح (وليس تتبعاً لحظياً لخط باص أو مقعد محدد).`
+              : `لا توجد أعداد سائقين محمّلة حالياً لمنطقة ${target} في ملخص الجلسة.`;
+          })()
+        : 'القراءة اللحظية لتوفر الباصات والمقاعد المشتركة غير محمّلة في هذه اللحظة.';
+
+    return {
+      intent: 'zone_availability',
+      title: routeDesc ? `توفر باص / خط مشترك ${routeDesc}` : 'توفر الباصات والخطوط المشتركة الآن',
+      replyText: `${
+        !context.isOnline
+          ? 'أنت غير متصل بالإنترنت حالياً، لذلك القراءة اللحظية لتوفر الباصات غير متوفرة.'
+          : 'لا أؤكد توفر باص أو مقعد لحظي دون قراءة مباشرة من الخادم.'
+      } ${loadedAreaNote}`,
+      bullets: [
+        'للتحقق اللحظي من الخطوط والمقاعد المتاحة: افتح قسم «خريطة الباصات» أثناء الاتصال بالإنترنت.',
+        routeDesc
+          ? `(أ) لحجز مقعد مشترك فعلياً: اكتب «احجز مقعد مشترك ${routeDesc}» (تظهر بطاقة تأكيد صريحة).`
+          : '(أ) لحجز مقعد مشترك: اكتب «احجز مقعد مشترك من [المنطقة] إلى [المنطقة]».',
+        routeDesc
+          ? `(ب) إذا كنت تقصد مشواراً فردياً: اكتب «احجز لي ${routeDesc}».`
+          : '(ب) إذا كنت تقصد مشواراً فردياً: اكتب «احجز لي من [المنطقة] إلى [المنطقة]».',
+        '(ج) لمعرفة التسعيرة الرسمية: اكتب «كم السعر من [المنطقة] إلى [المنطقة]؟».',
+      ],
+      clarifyingQuestion: 'هل تقصد متابعة مقعد مشترك، أم تجهيز مشوار فردي، أم استعلام التسعيرة الرسمية؟',
+      groundedSourceNote: context.isOnline
+        ? 'تم الفصل بين استفسار الباص/الخط وبين طلب الحجز الفردي — لم يُنشأ أي حجز.'
+        : 'غير متصل بالإنترنت — ملخص جلسة محلي فقط.',
+      nextSlots: { ...nextSlots, awaitingSlot: undefined },
+    };
+  }
+
+  // (b) Explicit or colloquial ride / booking intent
   if (wantsBook) {
     if (context.role === 'passenger') {
+      // Soft/incomplete phrasing (e.g. «أبغى أوصل التواهي» without origin or explicit booking command)
+      // triggers Safe Intent Disambiguation instead of guessing or creating a booking card!
+      const hasBothAreas = Boolean(nextSlots.originAreaName && nextSlots.destinationAreaName);
+      if (!hasExplicitBookVerb && !hasBothAreas) {
+        const disambig = buildSafeDisambiguationReply({
+          context,
+          originAreaName: origin?.name || nextSlots.originAreaName,
+          destinationAreaName: destination?.name || nextSlots.destinationAreaName,
+          hasNowWord,
+          hasBusWord: hasBusOrRouteWord,
+          hasBookingWord: true,
+        });
+        return {
+          intent: 'unknown_or_unavailable',
+          title: disambig.title,
+          replyText: disambig.replyText,
+          bullets: disambig.bullets,
+          clarifyingQuestion: disambig.clarifyingQuestion,
+          groundedSourceNote: disambig.groundedSourceNote,
+          nextSlots: { ...nextSlots, awaitingSlot: undefined },
+        };
+      }
       return buildBookTripConfirmation(context, nextSlots);
     }
     return buildNonPassengerRouteGuidance(context, nextSlots);
@@ -1147,23 +1295,31 @@ export function processAssistantTurn(params: {
     }
   }
 
-  // Fallback: Do NOT guess a booking confirmation from a lone/ambiguous area mention.
-  // Explicitly disclose missing data and ask a clear clarifying question instead.
-  if (nextSlots.originAreaName || nextSlots.destinationAreaName) {
-    if (context.role === 'passenger') {
-      const areaLabel =
-        nextSlots.originAreaName && nextSlots.destinationAreaName
-          ? `${nextSlots.originAreaName} ↔ ${nextSlots.destinationAreaName}`
-          : nextSlots.originAreaName || nextSlots.destinationAreaName;
+  // Safe Intent Disambiguation for short/colloquial/area-only phrasing
+  // (NEVER creates a fake booking or guesses missing prices/buses!)
+  if (
+    nextSlots.originAreaName ||
+    nextSlots.destinationAreaName ||
+    hasNowWord ||
+    hasFareWord ||
+    hasBusOrRouteWord
+  ) {
+    if (context.role === 'passenger' || !context.isAuthenticated) {
+      const disambig = buildSafeDisambiguationReply({
+        context,
+        originAreaName: origin?.name || nextSlots.originAreaName,
+        destinationAreaName: destination?.name || nextSlots.destinationAreaName,
+        hasNowWord,
+        hasBusWord: hasBusOrRouteWord,
+        hasFareWord,
+      });
       return {
         intent: 'unknown_or_unavailable',
-        title: 'بيانات غير كافية للإجابة الدقيقة',
-        replyText: `ذكرت «${areaLabel}»، لكن لا تتوفر لدي إجابة مؤكدة على هذا السؤال بصيغته الحالية ولا أفترض تفاصيل غير متاحة.`,
-        clarifyingQuestion:
-          'هل تريد الاستعلام عن التسعيرة الرسمية لهذا المسار، أم تجهيز بطاقة تأكيد حجز رحلة؟',
-        groundedSourceNote: context.isOnline
-          ? 'لم يتم إنشاء أي حجز أو تخمين بيانات غير موثقة.'
-          : 'التطبيق غير متصل حالياً بالإنترنت ولا يمكن التحقق من البيانات المباشرة.',
+        title: disambig.title,
+        replyText: disambig.replyText,
+        bullets: disambig.bullets,
+        clarifyingQuestion: disambig.clarifyingQuestion,
+        groundedSourceNote: disambig.groundedSourceNote,
         nextSlots: { ...nextSlots, awaitingSlot: undefined },
       };
     }
@@ -1171,14 +1327,16 @@ export function processAssistantTurn(params: {
   }
 
   // Fallback: Explicitly state data is unavailable in the scoped context
+  const unknownReply = buildUnknownFallbackReply(context, {
+    isOnline: context.isOnline,
+    isFallbackMode: false,
+  });
   return {
     intent: 'unknown_or_unavailable',
-    title: 'لم تتوفر بيانات مطابقة لهذا الطلب',
-    replyText:
-      'عذراً، لا تتوفر لدي بيانات مؤكدة للإجابة على هذا السؤال ضمن حسابك حالياً، ولا أقدّم تخمينات غير موثقة. يمكنك السؤال عن: السائقين المتاحين، التسعيرة الرسمية بين منطقتين، خطوط السير، رحلاتك، طلباتك، أو طلب حجز رحلة مع تحديد الانطلاق والوجهة.',
-    groundedSourceNote: context.isOnline
-      ? 'لا يتم اختلاق أي إجابة غير مسندة بسياق الحساب النشط.'
-      : 'التطبيق غير متصل حالياً بالإنترنت ولا يمكن تحديث البيانات المباشرة.',
+    title: unknownReply.title,
+    replyText: unknownReply.replyText,
+    bullets: unknownReply.bullets,
+    groundedSourceNote: unknownReply.groundedSourceNote,
     nextSlots,
   };
 }
@@ -1206,27 +1364,29 @@ function buildNonPassengerRouteGuidance(
 
   const scopeHint =
     context.role === 'driver'
-      ? 'أنت تتصفح حالياً ضمن نطاق السائق؛ إرسال حجوزات الركاب يتم من واجهة/حساب الراكب، لكن يمكنك متابعة الطلبات المتاحة أو تحديث حالة التوفر من هنا.'
-      : 'أنت تتصفح حالياً ضمن نطاق الإدارة المصرح به؛ إرسال حجوزات الركاب يتم من حساب الراكب، ويمكنك من هنا مراجعة الإحصائيات التشغيلية أو ملخص التوجيه المعلق.';
+      ? 'تنفيذ حجوزات الركاب يتم من حساب الراكب فقط، لكن يمكنك من هنا متابعة الطلبات المتاحة لك أو تحديث حالة التوفر أو تسعيرتك.'
+      : 'رفض تنفيذ الحجز خاص بالصلاحية (الحجز للراكب فقط)، أما عرض المعلومات المسموحة فمتاح: يمكنك الاطلاع على ملخص المناطق والإحصائيات التشغيلية وطلبات التوجيه المعلقة ضمن جلستك.';
 
   return {
     intent: 'mutate_book_trip',
-    title: `فهمت طلبك: ${routeText}`,
+    title: `فصل واضح بخصوص: ${routeText}`,
     replyText: scopeHint,
     bullets: [
-      `المناطق المتاحة في الجلسة: ${availableAreasPreview}`,
+      `ملخص المناطق المحمّل في الجلسة: ${availableAreasPreview}`,
       ...(context.role === 'admin' && context.availabilityFlags.requestsLoaded
-        ? [`طلبات التوجيه المعلقة حالياً: ${context.operationalStats.openRequestsCount ?? context.dispatchSummary.pendingRequests.length}`]
+        ? [`ملخص الطلبات المعلقة المصرّح بعرضها: ${context.operationalStats.openRequestsCount ?? context.dispatchSummary.pendingRequests.length}`]
+        : context.role === 'admin'
+        ? ['ملخص الطلبات المعلقة غير محمّل حالياً في الجلسة (ليست قراءة لحظية).']
         : []),
     ],
     clarifyingQuestion: missingPickup
-      ? `هل تقصد البحث عن مسار يبدأ من منطقة محددة إلى ${to}؟ أم ترغب بعرض ملخص الطلبات/التوجيه؟`
+      ? `هل تقصد عرض ملخص الطلبات/المناطق المتعلقة بـ ${to}؟ أم متابعة صلاحيات دورك الحالية؟`
       : 'هل ترغب بعرض المناطق المتاحة أو ملخص الطلبات ضمن صلاحياتك الحالية؟',
-    groundedSourceNote: 'لم يتم إنشاء أي حجز أو عرض بيانات غير مصرح بها لهذا الدور.',
+    groundedSourceNote: 'لم يتم إنشاء أي حجز أو كشف بيانات غير مصرح بها، مع إتاحة عرض المعلومات المسموحة.',
     nextSlots: {
       ...slots,
       lastIntent: 'mutate_book_trip',
-      awaitingSlot: missingPickup ? 'origin' : undefined,
+      awaitingSlot: undefined,
     },
   };
 }

@@ -119,7 +119,7 @@ function getStateMeta(
     case 'offline':
       return {
         title: 'لا يوجد اتصال بالإنترنت',
-        subtitle: 'يمكنك متابعة الكتابة في الوضع المحلي تلقائياً',
+        subtitle: 'العرض المحلي للبيانات المحمّلة فقط — لا تُنفّذ حجوزات أو تعديلات دون اتصال',
         ringColor: 'border-slate-300 dark:border-slate-600',
         buttonBg: 'bg-slate-600 hover:bg-slate-700 text-white shadow-slate-900/20',
         waveColor: 'bg-slate-400 dark:bg-slate-600',
@@ -128,7 +128,7 @@ function getStateMeta(
     case 'error':
       return {
         title: 'تعذر بدء الجلسة المباشرة',
-        subtitle: 'يمكنك المحاولة مجدداً أو متابعة الكتابة بسهولة',
+        subtitle: 'يمكنك متابعة الكتابة والإملاء الصوتي والأدوات المحلية مباشرة',
         ringColor: 'border-amber-300 dark:border-amber-700',
         buttonBg: 'bg-teal-800 hover:bg-teal-700 text-white shadow-teal-950/20',
         waveColor: 'bg-amber-400 dark:bg-amber-500',
@@ -138,15 +138,15 @@ function getStateMeta(
     default:
       return {
         title: isFallbackMode
-          ? 'مساعد «على وين» جاهز'
+          ? 'مساعد «على وين» جاهز بالوضع البديل'
           : isAuthenticated
           ? 'مساعد «على وين» الذكي'
-          : 'مساعد «على وين»',
+          : 'مساعد «على وين» · زائر',
         subtitle: isFallbackMode
-          ? 'الإدخال الكتابي هو الأساسي — الجلسة المباشرة غير متاحة حالياً'
+          ? 'البث الصوتي المباشر غير متاح هنا — الكتابة والإملاء والأدوات المحلية جاهزة'
           : isAuthenticated
-          ? 'اضغط على شعار المساعد لبدء جلسة صوتية اختيارية أو تابع بالكتابة أدناه'
-          : 'سجّل دخولك لبدء جلسة صوتية مباشرة، أو اكتب رسالتك مباشرة أدناه',
+          ? 'الكتابة هي الأساسية؛ اضغط على الشعار لجلسة صوتية اختيارية (لا يُنفّذ تعديل دون تأكيد)'
+          : 'تصفّح شرح المزايا بالكتابة، وسجّل دخولك لبدء الجلسة المباشرة والأدوات الخاصة',
         ringColor: 'border-teal-200 dark:border-teal-800/70',
         buttonBg: 'bg-teal-800 hover:bg-teal-700 text-white shadow-teal-950/20',
         waveColor: 'bg-teal-500/35 dark:bg-teal-400/30',
