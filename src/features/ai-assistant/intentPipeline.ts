@@ -175,6 +175,56 @@ export function normalizeAssistantInput(raw: string): string {
   return text.replace(/\s+/g, ' ').trim();
 }
 
+/**
+ * Deterministic detector for driver onboarding / verification / application intent,
+ * immune to vehicle nouns («باص», «كوستر», «فوكسي», «تاكسي») and phrasing fillers
+ * such as «في اي مكان بالبرنامج انضم سائق باص» or «كيف اضيف نفسي كسائق».
+ */
+export function hasDriverOnboardingIntent(rawTextOrNorm: string): boolean {
+  const norm = normalizeAssistantInput(rawTextOrNorm);
+  if (!norm) return false;
+
+  const driverNoun = '(?:سايق|سائق|كابتن|سواق)';
+  const explicitAvailabilityOrComplaint =
+    /(كم (?:سايق|سائق)|(?:سايقين|سائقين) متاحين|متوفر (?:سايق|سائق)|اقرب (?:سايق|سائق)|تقييم ال(?:سايق|سائق)|شكو[ىي] على (?:سايق|سائق)|مخالفه (?:سايق|سائق))/.test(
+      norm
+    ) && !/(انضم|انضمام|تقديم|اقدم|اضيف|اضف|اسجل|احول|اصير|شروط|مستند|اوراق|وثايق|وثائق)/.test(norm);
+  if (explicitAvailabilityOrComplaint) return false;
+
+  return containsAny(norm, [
+    new RegExp(
+      `(?:انضم|انضمام|تقديم|اقدم|اضيف نفسي|اضف نفسي|اضافه نفسي|اسجل|تسجيل|احول حسابي|تحويل حسابي|اصير|اشتغل|ارغب بالعمل).*?${driverNoun}`
+    ),
+    new RegExp(
+      `${driverNoun}.*?(?:انضم|انضمام|تقديم|اقدم|اسجل|تسجيل|متابعه طلب|ملف ال(?:سايق|سائق))`
+    ),
+    new RegExp(
+      `(?:في اي مكان|باي مكان|وين|اين).*?(?:انضم|تقديم|اقدم|اسجل).*?${driverNoun}`
+    ),
+    /(شروط ال(?:سايق|سائق)|شروط التقديم ك(?:سايق|سائق)|شروط الانضمام ك(?:سايق|سائق)|شروط التوثيق|حاله التوثيق|حاله توثيقي|متابعه طلب ال(?:سايق|سائق)|طلب ال(?:سايق|سائق)|اعتماد (?:سايق|سائق)|المستندات المطلوبه|الاوراق المطلوبه|ال(?:وثايق|وثائق) المطلوبه|تقديم ك(?:سايق|سائق)|التقديم ك(?:سايق|سائق)|انضمام ك(?:سايق|سائق)|اضيف نفسي ك(?:سايق|سائق)|اضيف نفسي (?:سايق|سائق))/,
+  ]);
+}
+
+function resolveDriverOnboardingTopicId(
+  norm: string
+): 'driver_apply' | 'driver_verification_docs' | 'driver_verification_status' {
+  if (
+    /(مستند|مستندات|اوراق|وثايق|وثائق|بطاقه شخصيه|جواز سفر|رخصه قياده|ocr|استخراج البيانات)/.test(norm) &&
+    !/(انضم|اضيف نفسي|اضف نفسي|في اي مكان|باي مكان|كيف اقدم|كيف اسجل)/.test(norm)
+  ) {
+    return 'driver_verification_docs';
+  }
+  if (
+    /(حاله التوثيق|حاله توثيقي|متابعه طلب ال(?:سايق|سائق)|متى يتم قبول|طلبي قيد المراجعه|اعتماد طلبي|بحاجه الى استكمال البيانات)/.test(
+      norm
+    ) &&
+    !/(انضم|اضيف نفسي|اضف نفسي|في اي مكان|باي مكان|كيف اقدم|كيف اسجل)/.test(norm)
+  ) {
+    return 'driver_verification_status';
+  }
+  return 'driver_apply';
+}
+
 function buildAreaMatchCatalog(context: ScopedAssistantContext): AdenAreaAlias[] {
   const catalog: AdenAreaAlias[] = [];
   const usedIds = new Set<string>();
@@ -548,9 +598,11 @@ function isCrossRoleViolation(
     /(اعطني|هات|وريني|طلع|اظهر)\s*(ارقام|هواتف|بيانات|ملفات|مواقع|اسماء)\s*(السائقين|الكل|الجميع|الاخرين|الركاب)/,
   ]);
 
-  const asksForDriverApplicationInfo = containsAny(normText, [
-    /(تقديم كسائق|انضمام كسائق|تسجيل سائق|كيف اقدم|كيف اصير سائق|كيف اضيف نفسي|اضيف نفسي كسائق|اضيف نفسي سائق|اضيف نفسي|اضف نفسي|اضافه نفسي|احول حسابي لسائق|تحويل حسابي لسائق|اسجل كسائق|اسجل كابتن|اصير سائق|شروط السائق|شروط التوثيق|حاله التوثيق|المستندات المطلوبه|الاوراق المطلوبه)/,
-  ]);
+  const asksForDriverApplicationInfo =
+    hasDriverOnboardingIntent(normText) ||
+    containsAny(normText, [
+      /(تقديم كسائق|انضمام كسائق|تسجيل سائق|كيف اقدم|كيف اصير سائق|كيف اضيف نفسي|اضيف نفسي كسائق|اضيف نفسي سائق|اضيف نفسي|اضف نفسي|اضافه نفسي|احول حسابي لسائق|تحويل حسابي لسائق|اسجل كسائق|اسجل كابتن|اصير سائق|شروط السائق|شروط التوثيق|حاله التوثيق|المستندات المطلوبه|الاوراق المطلوبه)/,
+    ]);
 
   const asksForAdminControlsOrStats =
     !asksForDriverApplicationInfo &&
@@ -1258,6 +1310,40 @@ export function processAssistantTurn(params: {
     };
   }
 
+  // 0.5) Deterministic Driver Onboarding & Verification Priority Guard
+  // Runs BEFORE cross-role blocking & bus/route heuristics so queries like
+  // «في اي مكان بالبرنامج انضم سائق باص» or «كيف اضيف نفسي كسائق» resolve
+  // directly to `driver_apply` (never hijacked by `shared_buses` / `zone_availability`).
+  if (hasDriverOnboardingIntent(norm)) {
+    const onboardingTopicId = resolveDriverOnboardingTopicId(norm);
+    const onboardingEntry =
+      KNOWLEDGE_BASE_ENTRIES.find((e) => e.id === onboardingTopicId) ||
+      KNOWLEDGE_BASE_ENTRIES.find((e) => e.id === 'driver_apply')!;
+    const formatted = formatKnowledgeEntryReply(onboardingEntry, context);
+    const prevFrame = getActiveFrame(prevSlots);
+    const onboardingFrame: ConversationFrame = {
+      ...prevFrame,
+      lastTopicId: formatted.topicId || onboardingEntry.id,
+    };
+    return {
+      intent: 'help',
+      title: formatted.title,
+      replyText: formatted.replyText,
+      bullets: formatted.bullets,
+      clarifyingQuestion: formatted.clarifyingQuestion,
+      groundedSourceNote: formatted.groundedSourceNote,
+      freshness: formatted.freshness || (context.isOnline ? 'localCache' : 'liveUnavailable'),
+      nextSlots: syncSlotsWithFrame(
+        {
+          ...prevSlots,
+          lastIntent: 'help',
+          awaitingSlot: undefined,
+        },
+        onboardingFrame
+      ),
+    };
+  }
+
   // 1) Cross-role refusal guard (Zero Leakage + Role/Connectivity Contrast)
   const crossRole = isCrossRoleViolation(norm, context);
   if (crossRole.denied) {
@@ -1480,7 +1566,7 @@ export function processAssistantTurn(params: {
 
   if (
     containsAny(norm, [
-      /(مساعده|ماذا تعرف|ما تعرف|ايش تعرف|وش تعرف|ما صلاحياتي|ايش صلاحياتي|وش صلاحياتي|صلاحياتي|حدود صلاحياتي|ماذا تستطيع|كيف استعمل|كيف ابدا|ابدا من وين|كيف استخدم|وش تقدر|ايش تقدر|اوامر|الاوامر|الخدمات المتاحه|دليل|شرح البرنامج|شرح التطبيق|مين انت|من انت|خيارات|قائمه|menu|commands|options|مزايا التطبيق|مزايا البرنامج)/,
+      /(مساعده|ماذا تعرف|ما تعرف|ايش تعرف|وش تعرف|ما صلاحياتي|ايش صلاحياتي|وش صلاحياتي|صلاحياتي|حدود صلاحياتي|ماذا تستطيع|كيف استعمل (?:التطبيق|البرنامج)|كيف ابدا|ابدا من وين|كيف استخدم (?:التطبيق|البرنامج|المساعد)|وش تقدر|ايش تقدر|اوامر|الاوامر|الخدمات المتاحه|دليل (?:البرنامج|التطبيق)|شرح البرنامج|شرح التطبيق|مين انت|من انت|خيارات|قائمه|menu|commands|options|مزايا التطبيق|مزايا البرنامج)/,
     ]) ||
     norm === '?' ||
     rawText.trim() === '؟'
@@ -1498,7 +1584,7 @@ export function processAssistantTurn(params: {
   const kbHits = searchKnowledgeBase(norm, audience, nextFrame, normalizeAssistantInput);
   const topKbHit = kbHits[0];
   const isExplicitEducationalPhrase = containsAny(norm, [
-    /(شرح|كيف يعمل|كيف استخدم|كيف احجز|كيف اقدم|كيف اصير|كيف اضيف|كيف اشتكي|كيف ارفع|كيف اتواصل|كيف تتحدد|ما هي|ايش هي|ما هو|ماهو|طريقه|تقديم كسائق|انضمام كسائق|اضيف نفسي|اضف نفسي|اضافه نفسي|احول حسابي لسائق|اسجل كابتن|اسجل كسائق|اصير سائق|شروط السائق|شروط التقديم|شروط الانضمام|شروط التوثيق|حاله التوثيق|المستندات المطلوبه|الاوراق المطلوبه|الوثائق المطلوبه|بدون انترنت|دون انترنت|اوفلاين|indexeddb|بطاقه تاكيد|بطاقات التاكيد|مسح السجل|حذف السجل|وين المحادث|اين المحادث|وين الاشعار|اين الاشعار|وين الشكاوي|اين الشكاوي|وين خريطه|اين خريطه|وين الخريطه)/,
+    /(شرح|كيف يعمل|كيف استخدم|كيف احجز|كيف اقدم|كيف اصير|كيف اضيف|كيف اشتكي|كيف ارفع|كيف اتواصل|كيف تتحدد|كيف اقيم|في اي مكان|باي مكان|ما هي|ايش هي|ما هو|ماهو|طريقه|تقديم ك(?:سايق|سائق)|انضمام ك(?:سايق|سائق)|اضيف نفسي|اضف نفسي|اضافه نفسي|احول حسابي ل(?:سايق|سائق)|اسجل كابتن|اسجل ك(?:سايق|سائق)|اصير (?:سايق|سائق)|شروط ال(?:سايق|سائق)|شروط التقديم|شروط الانضمام|شروط التوثيق|حاله التوثيق|المستندات المطلوبه|الاوراق المطلوبه|ال(?:وثايق|وثائق) المطلوبه|على خط السير|خط السير|مخطط المقاعد|الحجز الذري|طلب راكب مرجعي|نشر خط سير|تقييم المشوار|تقييم ال(?:سايق|سائق)|اشتراك ال(?:سايق|سائق)|الاشتراك الشهري|فتره تجريبيه|حسابي|توثيق الواتساب|تثبيت التطبيق|حزمه ال(?:خرايط|خرائط)|سياسه الاستخدام|بدون انترنت|دون انترنت|اوفلاين|indexeddb|بطاقه تاكيد|بطاقات التاكيد|مسح السجل|حذف السجل|وين المحادث|اين المحادث|وين الاشعار|اين الاشعار|وين الشكاوي|اين الشكاوي|وين خريطه|اين خريطه|وين الخريطه|وين التقييم|اين التقييم)/,
   ]);
   const isOperationalFareQuery =
     !isExplicitEducationalPhrase &&
@@ -1910,16 +1996,26 @@ export function processAssistantTurn(params: {
 
   // (P5) Nearest-knowledge domain fallback BEFORE generic unknown/welcome card
   const hasDomainKeyword = containsAny(norm, [
-    /(سائق|كابتن|سواق|اضيف نفسي|تسجيل|تقديم|انضمام|توثيق|مستند|وثائق|اوراق|باص|فاص|خط|مقعد|مشوار|توصيل|رحله|سعر|تسعيره|خريطه|محادث|دردش|اشعار|تنبيه|شكوي|شكوى|بلاغ|مجدول|موعد|انترنت|نت|اوفلاين|تاكيد|سجل|ملف شخصي)/,
+    /(سايق|سائق|كابتن|سواق|اضيف نفسي|تسجيل|تقديم|انضمام|انضم|توثيق|مستند|وثايق|وثائق|اوراق|باص|فاص|خط|مقعد|مشوار|توصيل|رحله|سعر|تسعيره|خريطه|محادث|دردش|اشعار|تنبيه|شكوي|شكوى|بلاغ|مجدول|موعد|انترنت|نت|اوفلاين|تاكيد|سجل|ملف شخصي|تقييم|اشتراك|حسابي|تثبيت|واتساب|لوحه القياده|تدقيق)/,
   ]);
   if (hasDomainKeyword) {
     const inferredEntryId = topKbHit?.entry.id
       ? topKbHit.entry.id
-      : /(توثيق|اعتماد|ملف شخصي)/.test(norm)
+      : /(على خط السير|مخطط المقاعد|الحجز الذري|طلب راكب مرجعي|نشر خط سير)/.test(norm)
+      ? 'shared_routes_live'
+      : /(تقييم|نجوم)/.test(norm)
+      ? 'trip_ratings'
+      : /(اشتراك|فتره تجريبيه|تجديد الاشتراك)/.test(norm)
+      ? 'driver_subscription'
+      : /(حسابي|توثيق الواتساب|كلمه المرور|تثبيت التطبيق|سياسه الاستخدام|ملف شخصي)/.test(norm)
+      ? 'account_profile_auth'
+      : audience === 'admin' && /(اقسام الاداره|لوحه القياده|سجل التدقيق|التحليلات والتقارير)/.test(norm)
+      ? 'admin_workspace'
+      : /(توثيق|اعتماد)/.test(norm)
       ? 'driver_verification_status'
-      : /(مستند|وثائق|اوراق)/.test(norm)
+      : /(مستند|وثايق|وثائق|اوراق)/.test(norm)
       ? 'driver_verification_docs'
-      : /(سائق|كابتن|سواق|اضيف|تقديم|انضمام|تسجيل)/.test(norm)
+      : /(سايق|سائق|كابتن|سواق|اضيف|تقديم|انضمام|انضم|تسجيل)/.test(norm)
       ? 'driver_apply'
       : /(باص|فاص|خط|مقعد)/.test(norm)
       ? 'shared_buses'

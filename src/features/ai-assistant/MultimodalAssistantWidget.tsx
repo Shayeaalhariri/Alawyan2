@@ -27,6 +27,7 @@ import {
 } from './confirmedActions';
 import {
   extractRouteEntities,
+  hasDriverOnboardingIntent,
   normalizeAssistantInput,
   processAssistantTurn,
 } from './intentPipeline';
@@ -868,8 +869,11 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
     };
 
     const isGuideOrKnowledgeQuery = (): boolean => {
+      if (hasDriverOnboardingIntent(norm)) {
+        return true;
+      }
       if (
-        /(كيف|شرح|ما هي|ايش هي|ما هو|ماهو|ماذا تعرف|ما تعرف|ايش تعرف|وش تعرف|ما صلاحياتي|ايش صلاحياتي|وش صلاحياتي|صلاحياتي|مزايا|طريقه|دليل|بطاقه تاكيد|بطاقات التاكيد|مسح السجل|امسح السجل|حذف السجل|اوفلاين|دون انترنت|بدون انترنت|بدون نت|دون نت|indexeddb|توثيق|تقديم كسائق|انضمام كسائق|شروط التقديم|شروط الانضمام|شروط السائق|المستندات المطلوبه|الاوراق المطلوبه|حاله التوثيق|اضيف نفسي|اضف نفسي|اضافه نفسي|اسجل كابتن|اسجل كسائق|احول حسابي|اصير سائق|وين المحادث|اين المحادث|وين الاشعار|اين الاشعار|وين الشكاوي|اين الشكاوي|وين خريطه|اين خريطه|والعوده|والرجعه|موضوع جديد|ابدا من جديد|مقعدين|راكبين|كم يصير|بكم يصير)/.test(
+        /(كيف|شرح|ما هي|ايش هي|ما هو|ماهو|ماذا تعرف|ما تعرف|ايش تعرف|وش تعرف|ما صلاحياتي|ايش صلاحياتي|وش صلاحياتي|صلاحياتي|مزايا|طريقه|دليل|في اي مكان|باي مكان|بطاقه تاكيد|بطاقات التاكيد|مسح السجل|امسح السجل|حذف السجل|اوفلاين|دون انترنت|بدون انترنت|بدون نت|دون نت|indexeddb|توثيق|تقديم ك(?:سايق|سائق)|انضمام ك(?:سايق|سائق)|شروط التقديم|شروط الانضمام|شروط ال(?:سايق|سائق)|المستندات المطلوبه|الاوراق المطلوبه|حاله التوثيق|اضيف نفسي|اضف نفسي|اضافه نفسي|اسجل كابتن|اسجل ك(?:سايق|سائق)|احول حسابي|اصير (?:سايق|سائق)|على خط السير|خط السير|مخطط المقاعد|الحجز الذري|طلب راكب مرجعي|نشر خط سير|تقييم المشوار|تقييم ال(?:سايق|سائق)|اشتراك ال(?:سايق|سائق)|الاشتراك الشهري|فتره تجريبيه|حسابي|توثيق الواتساب|تثبيت التطبيق|حزمه ال(?:خرايط|خرائط)|سياسه الاستخدام|لوحه القياده|سجل التدقيق|وين المحادث|اين المحادث|وين الاشعار|اين الاشعار|وين الشكاوي|اين الشكاوي|وين خريطه|اين خريطه|وين التقييم|اين التقييم|والعوده|والرجعه|موضوع جديد|ابدا من جديد|مقعدين|راكبين|كم يصير|بكم يصير)/.test(
           norm
         )
       ) {
@@ -893,6 +897,11 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
           'driver_apply',
           'driver_verification_docs',
           'driver_verification_status',
+          'driver_subscription',
+          'shared_routes_live',
+          'trip_ratings',
+          'account_profile_auth',
+          'admin_workspace',
           'offline_first',
           'confirmations',
           'clear_history',
@@ -1076,7 +1085,7 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
       if (/(شكاوي|شكوى|شكوتي|بلاغ)/.test(norm)) {
         return { name: 'get_my_complaints', args: {} };
       }
-      if (/(اشعار|اشعارات|تنبيه|رسائل|محادثه|محادثات|دردشه)/.test(norm)) {
+      if (/(اشعار|اشعارات|تنبيه|رسايل|رسائل|محادثه|محادثات|دردشه)/.test(norm)) {
         return { name: 'get_my_notifications_and_chats', args: {} };
       }
       if (/(مجدول|مواعيد|موعد|جدول)/.test(norm)) {
@@ -1091,7 +1100,7 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
       if (/(رحلاتي|رحلتي|حاله الطلب|طلباتي|طلبي)/.test(norm)) {
         return { name: 'get_my_trips_and_requests', args: {} };
       }
-      if (/(سائق|سائقين|كابتن|متاحين|اقرب)/.test(norm)) {
+      if (/(سايق|سايقين|سائق|سائقين|كابتن|متاحين|اقرب)/.test(norm)) {
         return { name: 'get_available_drivers', args: { onlyAvailable: true } };
       }
       return null;
