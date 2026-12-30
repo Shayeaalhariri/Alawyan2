@@ -1,4 +1,4 @@
-import type { DataFreshnessStatus, ScopedAssistantContext } from './types';
+import type { ConversationFrame, DataFreshnessStatus, ScopedAssistantContext } from './types';
 
 export type { DataFreshnessStatus } from './types';
 
@@ -53,6 +53,7 @@ export interface KnowledgeEntry {
   requirements: string;
   offlineBehavior: string;
   confirmationRequired: boolean;
+  defaultFreshness: DataFreshnessStatus;
   shortAnswer: string;
   bullets?: string[];
   followUpPrompts?: QuickPromptChip[];
@@ -120,6 +121,7 @@ export const KNOWLEDGE_BASE_ENTRIES: readonly KnowledgeEntry[] = [
     requirements: 'تسجيل دخول كراكب، اتصال بالإنترنت، تحديد منطقتي الانطلاق والوجهة، وبطاقة تأكيد صريحة.',
     offlineBehavior: 'يتطلب اتصالاً بالإنترنت لتجهيز بطاقة الحجز والتحقق من السائقين؛ يعرض الرحلات المحمّلة فقط دون اتصال.',
     confirmationRequired: true,
+    defaultFreshness: 'sessionSummary',
     shortAnswer:
       'يتيح لك قسم «خريطة عدن» طلب مشوار فردي مباشر بين منطقتين، مع عرض السائق المعتمد والسعر قبل نقرة «تأكيد التنفيذ».',
     bullets: [
@@ -143,6 +145,11 @@ export const KNOWLEDGE_BASE_ENTRIES: readonly KnowledgeEntry[] = [
       'الباصات والمقاعد المشتركه',
       'مقاعد مشتركه',
       'المقاعد المشتركه',
+      'مقعد مشترك',
+      'باص',
+      'فاص',
+      'خط',
+      'هل يوجد باص',
       'ما هي المقاعد المشتركه',
       'ايش المقاعد المشتركه',
       'كيف احجز مقعد',
@@ -162,6 +169,7 @@ export const KNOWLEDGE_BASE_ENTRIES: readonly KnowledgeEntry[] = [
     requirements: 'استعراض متاح للجميع؛ حجز مقعد مشترك يتطلب حساب راكب، اتصالاً بالإنترنت، وبطاقة تأكيد صريحة.',
     offlineBehavior: 'لا تتوفر قراءة لحظية لحالة الباصات أو المقاعد دون إنترنت؛ يُعرض فقط آخر ملخص محمّل في جلستك.',
     confirmationRequired: true,
+    defaultFreshness: 'sessionSummary',
     shortAnswer:
       'من قسم «خريطة الباصات» يمكنك استعراض خطوط السير، البحث بالكود أو اللوحة، ومتابعة توفر المقاعد المشتركة وحجز أو إلغاء مقعد ببطاقة تأكيد.',
     bullets: [
@@ -192,11 +200,20 @@ export const KNOWLEDGE_BASE_ENTRIES: readonly KnowledgeEntry[] = [
       'gps',
       'المديريات',
       'مناطق التغطيه',
+      'البريقه',
+      'التواهي',
+      'الشيخ عثمان',
+      'العريش',
+      'المعلا',
+      'المنصوره',
+      'خور مكسر',
+      'دار سعد',
     ],
     route: 'خريطة عدن / خريطة الباصات',
     requirements: 'متاح لجميع الأدوار؛ تحديث مواقع السائقين الحية يتطلب اتصالاً بالإنترنت.',
     offlineBehavior: 'دون إنترنت لا يتم تحديث مواقع GPS الحية أو أعداد السائقين اللحظية.',
     confirmationRequired: false,
+    defaultFreshness: 'sessionSummary',
     shortAnswer:
       'من «خريطة عدن» تستعرض المديريات وموقعك عبر GPS وتختار الانطلاق والوجهة، ومن «خريطة الباصات» تتابع جاهزية السائقين المعتمدين كأعداد عامة دون بيانات شخصية.',
     bullets: [
@@ -216,6 +233,10 @@ export const KNOWLEDGE_BASE_ENTRIES: readonly KnowledgeEntry[] = [
     aliases: [
       'تسعيره السائقين',
       'التسعيره الرسميه',
+      'التسعيره',
+      'كم السعر',
+      'بكم',
+      'كم يصير',
       'شرح التسعيره',
       'كيف تتحدد الاسعار',
       'نظام الاسعار',
@@ -228,6 +249,7 @@ export const KNOWLEDGE_BASE_ENTRIES: readonly KnowledgeEntry[] = [
     requirements: 'للراكب والزائر: عرض الأسعار المنشورة فقط. للسائق: تعديل السعر الافتراضي عبر بطاقة تأكيد صريحة.',
     offlineBehavior: 'عند انقطاع الإنترنت لا تُخمن أي تسعيرة؛ يُعرض فقط ما هو محمّل في جلستك إن وجد.',
     confirmationRequired: true,
+    defaultFreshness: 'sessionSummary',
     shortAnswer:
       'تُحسب الأسعار الرسمية وفق المسار ونوع المركبة في قواعد التسعيرة المنشورة، ويستطيع السائق ضبط سعره الافتراضي من حسابه بعد بطاقة تأكيد صريحة.',
     bullets: [
@@ -262,6 +284,7 @@ export const KNOWLEDGE_BASE_ENTRIES: readonly KnowledgeEntry[] = [
     requirements: 'تسجيل دخول (أطراف الرحلة فقط: راكب / سائق) واتصال بالإنترنت لتسليم الرسائل الجديدة.',
     offlineBehavior: 'تُقرأ آخر الرسائل المحمّلة محلياً فقط، ويتطلب إرسال رسائل جديدة عودة الاتصال.',
     confirmationRequired: false,
+    defaultFreshness: 'localCache',
     shortAnswer:
       'يتيح قسم «المحادثات» تواصلاً مباشراً وخاصاً بين الراكب والسائق بالرسائل النصية والصوتية والصور وإيصالات القراءة.',
     bullets: [
@@ -292,6 +315,7 @@ export const KNOWLEDGE_BASE_ENTRIES: readonly KnowledgeEntry[] = [
     requirements: 'تسجيل دخول (راكب / سائق / إدارة مصرّح بها) واتصال بالإنترنت لتحديث حالة القراءة.',
     offlineBehavior: 'تظهر التنبيهات المحمّلة مسبقاً فقط؛ تعليمها كمقروءة يتطلب إنترنت وبطاقة تأكيد.',
     confirmationRequired: true,
+    defaultFreshness: 'localCache',
     shortAnswer:
       'تجد تنبيهات المشاوير والجدولة والتحديثات داخل قسم «الإشعارات»، ويمكنك تعليمها كمقروءة من المساعد عبر بطاقة تأكيد صريحة.',
     bullets: [
@@ -326,6 +350,7 @@ export const KNOWLEDGE_BASE_ENTRIES: readonly KnowledgeEntry[] = [
     requirements: 'تسجيل دخول (راكب / سائق / إدارة مصرّح بها ضمن النطاق المسموح) واتصال بالإنترنت لإرسال البلاغ.',
     offlineBehavior: 'إرسال شكوى جديدة يتطلب اتصالاً بالإنترنت؛ لا يتم إرسال أو افتراض أي بلاغ دون إنترنت.',
     confirmationRequired: true,
+    defaultFreshness: 'localCache',
     shortAnswer:
       'يمكنك تقديم ومتابعة البلاغات حول المشاوير أو التسعيرة أو الخدمة عبر قسم «الشكاوى والبلاغات»، وإرسال أي بلاغ من المساعد يتم بعد بطاقة تأكيد صريحة.',
     bullets: [
@@ -357,6 +382,7 @@ export const KNOWLEDGE_BASE_ENTRIES: readonly KnowledgeEntry[] = [
     requirements: 'تسجيل دخول (راكب / سائق) واتصال بالإنترنت عند إنشاء أو تعديل موعد مجدول.',
     offlineBehavior: 'تُعرض المواعيد المحمّلة مسبقاً فقط؛ إنشاء أو تعديل الجدولة يتطلب اتصالاً بالإنترنت.',
     confirmationRequired: true,
+    defaultFreshness: 'localCache',
     shortAnswer:
       'ينظّم قسم «المشاوير المجدولة» رحلاتك المستقبلية مع تذكير تلقائي وتحويل الموعد إلى مشوار نشط عند حلوله.',
     bullets: [
@@ -376,10 +402,25 @@ export const KNOWLEDGE_BASE_ENTRIES: readonly KnowledgeEntry[] = [
     aliases: [
       'تقديم كسائق',
       'التقديم كسائق',
+      'كيف اضيف نفسي كسائق',
+      'كيف اضيف نفسي سائق',
+      'اضيف نفسي كسائق',
+      'اضيف نفسي سائق',
+      'اضيف نفسي',
+      'اضافه نفسي كسائق',
+      'اضف نفسي كسائق',
+      'احول حسابي لسائق',
+      'تحويل حسابي لسائق',
+      'اسجل كسائق',
+      'اسجل نفسي كسائق',
+      'اسجل كابتن',
+      'انضم كسائق',
       'انضمام كسائق',
       'كيف اقدم كسائق',
       'كيف اسجل كسائق',
+      'كيف اسجل كابتن',
       'كيف اصير سائق',
+      'اصير سائق',
       'اريد اشتغل سائق',
       'العمل كسائق',
       'تسجيل سائق جديد',
@@ -396,10 +437,11 @@ export const KNOWLEDGE_BASE_ENTRIES: readonly KnowledgeEntry[] = [
     offlineBehavior:
       'لا يمكن إرسال طلب التقديم أو رفع المستندات دون إنترنت؛ يتطلب اتصالاً بالإنترنت لاستكمال التوثيق.',
     confirmationRequired: false,
+    defaultFreshness: 'localCache',
     shortAnswer:
-      'يمكنك التقديم للعمل كسائق من داخل التطبيق عبر صفحة «التقديم كسائق» / «الملف الشخصي». تُراجع الطلبات والمستندات يدوياً من الجهة المختصة، ولا يعتمد المساعد أي حساب تلقائياً.',
+      'يمكنك إضافة نفسك والتقديم للعمل كسائق من داخل التطبيق عبر صفحة «التقديم كسائق» / «الملف الشخصي». تُراجع الطلبات والمستندات يدوياً من الجهة المختصة، ولا يعتمد المساعد أي حساب تلقائياً.',
     bullets: [
-      'الخطوات الأساسية: إنشاء حساب وتسجيل الدخول ← فتح التقديم كسائق ← إدخال بياناتك وبيانات المركبة والمنطقة ← إرفاق المستندات ← انتظار نتيجة المراجعة.',
+      'الخطوات الأساسية: إنشاء حساب وتسجيل الدخول ← فتح «التقديم كسائق» ← إدخال بياناتك وبيانات المركبة والمنطقة ← إرفاق المستندات ← انتظار نتيجة المراجعة.',
       'الشروط العامة: بيانات صحيحة ومطابقة للمستندات، مركبة صالحة للعمل في عدن، وتحديد نوع المركبة (تاكسي / ميكروباص / كوستر / فان) ونطاق التغطية.',
       'بعد الاعتماد: تظهر لك لوحة السائق لضبط حالة التوفر والتسعيرة واستقبال طلبات الركاب والمقاعد المشتركة.',
     ],
@@ -432,6 +474,7 @@ export const KNOWLEDGE_BASE_ENTRIES: readonly KnowledgeEntry[] = [
     requirements: 'صور واضحة ومقروءة للمستندات المطلوبة داخل نموذج التقديم، واتصال بالإنترنت أثناء الرفع.',
     offlineBehavior: 'رفع المستندات يتطلب اتصالاً مستقراً بالإنترنت؛ لا يتم حفظ أو إرسال ملفات التوثيق دون اتصال.',
     confirmationRequired: false,
+    defaultFreshness: 'localCache',
     shortAnswer:
       'يتطلب التقديم كسائق إرفاق مستندات إثبات الهوية ورخصة القيادة وبيانات وصور المركبة/اللوحة بشكل واضح ومطابق لبيانات النموذج.',
     bullets: [
@@ -454,6 +497,7 @@ export const KNOWLEDGE_BASE_ENTRIES: readonly KnowledgeEntry[] = [
       'حاله التوثيق',
       'حالة توثيقي',
       'توثيق الحساب',
+      'توثيق',
       'موثق',
       'حاله الحساب',
       'حالة حسابي',
@@ -470,6 +514,7 @@ export const KNOWLEDGE_BASE_ENTRIES: readonly KnowledgeEntry[] = [
     requirements: 'تسجيل دخول واتصال بالإنترنت لعرض آخر حالة اعتماد أو حفظ تحديثات الملف الشخصي.',
     offlineBehavior: 'قد تعرض الجلسة آخر حالة محمّلة فقط دون اتصال؛ التحقق من التحديث الجديد يتطلب إنترنت.',
     confirmationRequired: false,
+    defaultFreshness: 'localCache',
     shortAnswer:
       'يمكنك متابعة بيانات حسابك وحالة التوثيق أو الاعتماد مباشرة من قسم «الملف الشخصي». المراجعة تتم يدوياً من الجهة المختصة، ولا يعدّل المساعد حالة الاعتماد تلقائياً.',
     bullets: [
@@ -515,6 +560,7 @@ export const KNOWLEDGE_BASE_ENTRIES: readonly KnowledgeEntry[] = [
     requirements: 'متاح تلقائياً لجميع الأدوار دون إعداد إضافي.',
     offlineBehavior: 'يحفظ البيانات المسموحة المحمّلة مسبقاً محلياً عبر IndexedDB وجلسة المتصفح المعزولة للعرض فقط عند الانقطاع.',
     confirmationRequired: false,
+    defaultFreshness: 'localCache',
     shortAnswer:
       'يعمل «على وين» بمنهجية Offline-First: يحفظ البيانات المسموحة المحمّلة مسبقاً محلياً عبر IndexedDB لتصفّحها عند انقطاع الإنترنت، بينما تتطلب أي قراءة لحظية أو عملية تعديل عودة الاتصال.',
     bullets: [
@@ -547,6 +593,7 @@ export const KNOWLEDGE_BASE_ENTRIES: readonly KnowledgeEntry[] = [
     requirements: 'مفعّلة تلقائياً في جميع الأوضاع (المباشر والبديل) ولجميع الأدوار.',
     offlineBehavior: 'لا تُجهّز بطاقات تنفيذ غير قابلة للتنفيذ دون اتصال؛ تظهر رسالة واضحة بتعذّر التنفيذ.',
     confirmationRequired: true,
+    defaultFreshness: 'localCache',
     shortAnswer:
       'لا ينفّذ مساعد «على وين» أي حجز أو إلغاء أو تعديل سعر/توفر أو إرسال شكوى أو تعليم إشعارات تلقائياً؛ كل عملية تعديلية تعرض بطاقة تأكيد بتفاصيلها الدقيقة مع زري «تأكيد التنفيذ» و«إلغاء».',
     bullets: [
@@ -578,6 +625,7 @@ export const KNOWLEDGE_BASE_ENTRIES: readonly KnowledgeEntry[] = [
     requirements: 'متاح لجميع الأدوار دون إنترنت، ويتطلب تأكيداً داخل الشريط العلوي.',
     offlineBehavior: 'يعمل بالكامل محلياً داخل الجلسة الحالية دون الحاجة للاتصال بالإنترنت.',
     confirmationRequired: true,
+    defaultFreshness: 'localCache',
     shortAnswer:
       'يمكنك مسح سجل رسائل المساعد من أيقونة سلة المهملات أعلى النافذة ثم الضغط على «مسح». المسح يؤثر على جلسة المساعد المحلية فقط ولا يمسّ حسابك أو رحلاتك أو محادثاتك مع السائقين.',
     bullets: [
@@ -623,6 +671,7 @@ export const KNOWLEDGE_BASE_ENTRIES: readonly KnowledgeEntry[] = [
     requirements: 'متاح لجميع الأدوار؛ تُخصّص القائمة تلقائياً بحسب صلاحية جلستك الفعلية.',
     offlineBehavior: 'متاح بالكامل محلياً دون إنترنت.',
     confirmationRequired: false,
+    defaultFreshness: 'localCache',
     shortAnswer:
       'أشرح لك كل وحدات برنامج «على وين» وحدود صلاحيات دورك الحالي دون تخمين أو تنفيذ غير مؤكد.',
   },
@@ -768,6 +817,7 @@ function defaultNormalizeForSearch(raw: string): string {
     .replace(/\bدحين\b/g, 'الان')
     .replace(/\bذحين\b/g, 'الان')
     .replace(/\bهالحين\b/g, 'الان')
+    .replace(/\bتو\b/g, 'الان')
     .replace(/\bفين\b/g, 'وين')
     .replace(/\bابغا\b|\bابغي\b|\bابغى\b|\bاشتي\b|\bشتي\b|\bداير\b|\bعايز\b/g, 'اريد')
     .replace(/\bبكم\b/g, 'كم سعر')
@@ -831,13 +881,20 @@ const COLLOQUIAL_TOKEN_EXPANSIONS: Record<string, string[]> = {
   وين: ['فين', 'خريطه'],
   فين: ['وين', 'خريطه'],
   متاح: ['موجود', 'توفر'],
-  الان: ['دحين', 'ذحين'],
+  الان: ['دحين', 'ذحين', 'تو'],
   اريد: ['ابغي', 'اشتي'],
   اوراق: ['مستندات', 'وثائق'],
   وثائق: ['مستندات', 'اوراق'],
   توثيق: ['اعتماد', 'حاله', 'سائق'],
   انضمام: ['تقديم', 'سائق'],
-  سائق: ['كابتن'],
+  اضيف: ['تقديم', 'انضمام', 'تسجيل', 'سائق'],
+  اضافه: ['تقديم', 'انضمام', 'تسجيل'],
+  اسجل: ['تسجيل', 'تقديم', 'انضمام'],
+  احول: ['تحويل', 'تقديم'],
+  اصير: ['تقديم', 'انضمام'],
+  سائق: ['كابتن', 'سواق'],
+  كابتن: ['سائق'],
+  سواق: ['سائق', 'كابتن'],
   اوفلاين: ['انترنت', 'محلي'],
   انترنت: ['نت', 'اوفلاين', 'محلي'],
   نت: ['انترنت', 'اوفلاين', 'محلي'],
@@ -874,22 +931,56 @@ const ARABIC_STOPWORDS = new Set([
   'البرنامج',
 ]);
 
-function stripDefiniteArticle(token: string): string {
-  return token.length > 4 && token.startsWith('ال') ? token.slice(2) : token;
+/**
+ * Generates stems by stripping attached Arabic clitic prefixes (كـ، لـ، بـ، وـ، فـ)
+ * and the definite article (ال / كال / بال / وال / فال / لل), e.g.:
+ * «كسائق» -> ['كسائق', 'سائق'], «للتواهي» -> ['للتواهي', 'التواهي', 'تواهي'].
+ */
+function stripArabicClitics(token: string): string[] {
+  const variants = new Set<string>([token]);
+
+  const addArticleVariants = (t: string) => {
+    variants.add(t);
+    if (t.length >= 5 && t.startsWith('ال')) {
+      const bare = t.slice(2);
+      if (bare.length >= 3) variants.add(bare);
+    }
+  };
+
+  addArticleVariants(token);
+
+  if (token.length >= 5 && /^(كال|بال|وال|فال)/.test(token)) {
+    addArticleVariants(token.slice(1));
+  } else if (token.length >= 5 && token.startsWith('لل')) {
+    const rest = token.slice(2);
+    if (rest.length >= 3) {
+      variants.add(rest);
+      variants.add(`ال${rest}`);
+    }
+  }
+
+  if (token.length >= 4 && /^[كلبوف]/.test(token)) {
+    const afterClitic = token.slice(1);
+    if (afterClitic.length >= 3) {
+      addArticleVariants(afterClitic);
+    }
+  }
+
+  return Array.from(variants).filter((v) => v.length >= 2);
 }
 
 function expandQueryTokens(tokens: string[]): Set<string> {
   const expanded = new Set<string>();
   for (const raw of tokens) {
     if (!raw || raw.length < 2) continue;
-    expanded.add(raw);
-    const stripped = stripDefiniteArticle(raw);
-    if (stripped.length >= 2) expanded.add(stripped);
-    const synList =
-      COLLOQUIAL_TOKEN_EXPANSIONS[raw] || COLLOQUIAL_TOKEN_EXPANSIONS[stripped] || [];
-    for (const syn of synList) {
-      expanded.add(syn);
-      expanded.add(stripDefiniteArticle(syn));
+    for (const variant of stripArabicClitics(raw)) {
+      expanded.add(variant);
+      const synList = COLLOQUIAL_TOKEN_EXPANSIONS[variant] || [];
+      for (const syn of synList) {
+        for (const synVariant of stripArabicClitics(syn)) {
+          expanded.add(synVariant);
+        }
+      }
     }
   }
   return expanded;
@@ -897,13 +988,21 @@ function expandQueryTokens(tokens: string[]): Set<string> {
 
 /**
  * Searches the structured knowledge base using Arabic + Yemeni/Adeni normalization,
- * phonetic/STT fuzzy matching, synonym expansion, and weighted scoring.
+ * clitic-prefix stemming (كـ، لـ، بـ، وـ، فـ، ال), phonetic/STT fuzzy matching,
+ * synonym expansion, ConversationFrame context boosting, and weighted scoring.
  */
 export function searchKnowledgeBase(
   query: string,
   role: AssistantAudience,
-  normalizeFn: (raw: string) => string = defaultNormalizeForSearch
+  frameOrNormalizeFn?: ConversationFrame | ((raw: string) => string),
+  maybeNormalizeFn?: (raw: string) => string
 ): KnowledgeSearchResult[] {
+  const frame = typeof frameOrNormalizeFn === 'function' ? undefined : frameOrNormalizeFn;
+  const normalizeFn =
+    typeof frameOrNormalizeFn === 'function'
+      ? frameOrNormalizeFn
+      : maybeNormalizeFn || defaultNormalizeForSearch;
+
   const normQuery = normalizeFn(query);
   if (!normQuery || normQuery.length < 2) return [];
   const fuzzyQuery = phoneticNormalizeArabic(normQuery);
@@ -968,21 +1067,23 @@ export function searchKnowledgeBase(
       }
     }
 
-    // 2. Weighted token overlap (with Yemeni/Adeni synonyms & phonetic fuzzy fallback)
+    // 2. Weighted token overlap (with clitic stemming, Yemeni/Adeni synonyms & phonetic fuzzy fallback)
     if (expandedTokens.size > 0 || fuzzyQueryTokens.length > 0) {
       const entryTokens = new Set<string>();
       const fuzzyEntryTokens = new Set<string>();
       for (const piece of [entry.title, ...entry.aliases]) {
         for (const t of normalizeFn(piece).split(/\s+/)) {
           if (t.length >= 2 && !ARABIC_STOPWORDS.has(t)) {
-            entryTokens.add(t);
-            entryTokens.add(stripDefiniteArticle(t));
+            for (const stem of stripArabicClitics(t)) {
+              entryTokens.add(stem);
+            }
           }
         }
         for (const ft of phoneticNormalizeArabic(piece).split(/\s+/)) {
           if (ft.length >= 2 && !ARABIC_STOPWORDS.has(ft)) {
-            fuzzyEntryTokens.add(ft);
-            fuzzyEntryTokens.add(stripDefiniteArticle(ft));
+            for (const fstem of stripArabicClitics(ft)) {
+              fuzzyEntryTokens.add(fstem);
+            }
           }
         }
       }
@@ -990,14 +1091,16 @@ export function searchKnowledgeBase(
       let overlap = 0;
       let exactCoreOverlap = 0;
       for (const qt of queryTokens) {
-        const qtStripped = stripDefiniteArticle(qt);
-        if (entryTokens.has(qt) || entryTokens.has(qtStripped)) {
+        const qtVariants = stripArabicClitics(qt);
+        if (qtVariants.some((v) => entryTokens.has(v))) {
           overlap += 1;
           exactCoreOverlap += 1;
         } else {
-          const syns =
-            COLLOQUIAL_TOKEN_EXPANSIONS[qt] || COLLOQUIAL_TOKEN_EXPANSIONS[qtStripped] || [];
-          if (syns.some((s) => entryTokens.has(s) || entryTokens.has(stripDefiniteArticle(s)))) {
+          const syns = qtVariants.flatMap((v) => COLLOQUIAL_TOKEN_EXPANSIONS[v] || []);
+          const hasSynMatch = syns.some((s) =>
+            stripArabicClitics(s).some((sv) => entryTokens.has(sv))
+          );
+          if (hasSynMatch) {
             overlap += 0.75;
           }
         }
@@ -1007,18 +1110,19 @@ export function searchKnowledgeBase(
       if (exactCoreOverlap < queryTokens.length) {
         const fuzzyEntryArr = Array.from(fuzzyEntryTokens);
         for (const fqt of fuzzyQueryTokens) {
-          const fqtStripped = stripDefiniteArticle(fqt);
-          if (fuzzyEntryTokens.has(fqt) || fuzzyEntryTokens.has(fqtStripped)) {
+          const fqtVariants = stripArabicClitics(fqt);
+          if (fqtVariants.some((fv) => fuzzyEntryTokens.has(fv))) {
             overlap += 0.65;
             continue;
           }
-          if (fqtStripped.length >= 4) {
-            const maxEdit = fqtStripped.length >= 7 ? 2 : 1;
-            const hasClose = fuzzyEntryArr.some(
-              (et) => et.length >= 4 && boundedLevenshtein(fqtStripped, et, maxEdit) <= maxEdit
+          const hasClose = fqtVariants.some((fv) => {
+            if (fv.length < 4) return false;
+            const maxEdit = fv.length >= 7 ? 2 : 1;
+            return fuzzyEntryArr.some(
+              (et) => et.length >= 4 && boundedLevenshtein(fv, et, maxEdit) <= maxEdit
             );
-            if (hasClose) overlap += 0.55;
-          }
+          });
+          if (hasClose) overlap += 0.55;
         }
       }
 
@@ -1034,7 +1138,19 @@ export function searchKnowledgeBase(
       }
     }
 
-    if (score >= 42) {
+    // 3. ConversationFrame context boost for cohesive multi-turn follow-ups
+    if (score >= 30 && frame) {
+      if (frame.lastTopicId && frame.lastTopicId === entry.id) {
+        score += 6;
+      }
+      if ((frame.mode === 'bus' || frame.mode === 'shared') && entry.id === 'shared_buses') {
+        score += 6;
+      } else if (frame.mode === 'single' && entry.id === 'individual_booking') {
+        score += 6;
+      }
+    }
+
+    if (score >= 38) {
       const isAllowedForRole = entry.roles.includes(role);
       results.push({
         entry,
@@ -1071,7 +1187,7 @@ export function formatKnowledgeEntryReply(
       ? ' ملاحظة: أنت تتصفح كزائر — سجّل دخولك للوصول الفعلي إلى هذه الميزة.'
       : '';
 
-  const freshness: DataFreshnessStatus = context.isOnline ? 'localCache' : 'liveUnavailable';
+  const freshness: DataFreshnessStatus = !context.isOnline ? 'liveUnavailable' : entry.defaultFreshness;
 
   return {
     topicId: entry.id,

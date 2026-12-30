@@ -122,6 +122,7 @@ export function normalizeAssistantInput(raw: string): string {
     .replace(/\bدحين\b/g, 'الان')
     .replace(/\bذحين\b/g, 'الان')
     .replace(/\bهالحين\b/g, 'الان')
+    .replace(/\bتو\b/g, 'الان')
     .replace(/\bحاليا\b/g, 'الان')
     .replace(/\bفين\b/g, 'وين')
     .replace(/\bباجب\b/g, 'بكم')
@@ -548,7 +549,7 @@ function isCrossRoleViolation(
   ]);
 
   const asksForDriverApplicationInfo = containsAny(normText, [
-    /(تقديم كسائق|انضمام كسائق|تسجيل سائق|كيف اقدم|كيف اصير سائق|شروط السائق|شروط التوثيق|حاله التوثيق|المستندات المطلوبه|الاوراق المطلوبه)/,
+    /(تقديم كسائق|انضمام كسائق|تسجيل سائق|كيف اقدم|كيف اصير سائق|كيف اضيف نفسي|اضيف نفسي كسائق|اضيف نفسي سائق|اضيف نفسي|اضف نفسي|اضافه نفسي|احول حسابي لسائق|تحويل حسابي لسائق|اسجل كسائق|اسجل كابتن|اصير سائق|شروط السائق|شروط التوثيق|حاله التوثيق|المستندات المطلوبه|الاوراق المطلوبه)/,
   ]);
 
   const asksForAdminControlsOrStats =
@@ -569,7 +570,7 @@ function isCrossRoleViolation(
   ]);
 
   const isHowToQuestion = containsAny(normText, [
-    /(كيف|شرح|ما هي|ايش هي|ماهو|ما هو|وين|اين|مزايا|طريقه|دليل|ماذا تعرف|صلاحياتي)/,
+    /(كيف|شرح|ما هي|ايش هي|ماهو|ما هو|وين|اين|مزايا|طريقه|دليل|ماذا تعرف|صلاحياتي|اضيف نفسي|اضف نفسي|احول حسابي|اسجل كابتن|اصير سائق)/,
   ]);
 
   if (!context.isAuthenticated) {
@@ -875,6 +876,7 @@ function handleZoneAvailability(
       groundedSourceNote: context.isOnline
         ? 'المصدر: ملخص المناطق (غير محمل في الجلسة).'
         : 'أنت غير متصل بالإنترنت حالياً — لا تتوفر قراءة لحظية.',
+      freshness: 'liveUnavailable',
       nextSlots: slots,
     };
   }
@@ -885,6 +887,7 @@ function handleZoneAvailability(
   const sourceDisclosure = context.isOnline
     ? 'مصدر الأرقام: ملخص الجلسة المحمّل (وليس تتبعاً لحظياً للباصات في الشارع).'
     : 'مصدر الأرقام: آخر ملخص محفوظ في جلستك (غير متصل — ليست قراءة لحظية).';
+  const freshness: DataFreshnessStatus = context.isOnline ? 'sessionSummary' : 'liveUnavailable';
 
   if (targetName) {
     const normTarget = normalizeAssistantInput(targetName);
@@ -899,6 +902,7 @@ function handleZoneAvailability(
         title: `ملخص توفر السائقين في ${targetName}`,
         replyText: `حسب ملخص الجلسة المحمّل: لا يوجد سائقون متصلون مسجلون في منطقة ${targetName}. إجمالي المتاحين في عموم عدن ضمن الملخص: ${zone.totalAvailable}.`,
         groundedSourceNote: `${sourceDisclosure} أعداد عامة مجمعة بدون بيانات شخصية.`,
+        freshness,
         nextSlots: { ...slots, lastIntent: 'zone_availability', awaitingSlot: undefined },
       };
     }
@@ -911,7 +915,8 @@ function handleZoneAvailability(
         `متاحون الآن: ${matched.availableCount}`,
         `مشغولون حالياً: ${matched.busyCount}`,
       ],
-      groundedSourceNote: 'أعداد مجمعة فقط لحماية خصوصية السائقين.',
+      groundedSourceNote: `${sourceDisclosure} أعداد مجمعة فقط لحماية خصوصية السائقين.`,
+      freshness,
       nextSlots: { ...slots, lastIntent: 'zone_availability', awaitingSlot: undefined },
     };
   }
@@ -925,7 +930,8 @@ function handleZoneAvailability(
     title: 'ملخص توفر السائقين حسب المناطق',
     replyText: `إجمالي السائقين المتصلين المعتمدين الآن: ${zone.totalApprovedOnline} (${zone.totalAvailable} متاح، ${zone.totalBusy} مشغول).`,
     bullets: topAreas.length > 0 ? topAreas : ['لا توجد مناطق فيها سائقون متصلون حالياً.'],
-    groundedSourceNote: 'أعداد مجمعة فقط بدون أي بيانات خاصة للسائقين.',
+    groundedSourceNote: `${sourceDisclosure} أعداد مجمعة فقط بدون أي بيانات خاصة للسائقين.`,
+    freshness,
     nextSlots: { ...slots, lastIntent: 'zone_availability', awaitingSlot: undefined },
   };
 }
@@ -1482,23 +1488,50 @@ export function processAssistantTurn(params: {
     return buildRoleHelp(context, nextSlots);
   }
 
-  // Run structured Knowledge Base search with high-confidence priority BEFORE generic bus/route heuristics,
-  // so clear questions like «تقديم كسائق», «المستندات المطلوبة», «حالة التوثيق», «كيف يعمل التطبيق بدون نت»,
-  // or «كيف أحجز مقعد مشترك» ALWAYS receive accurate educational answers instead of generic welcome or fallback.
+  // (P1) Educational / Guide / Onboarding guard BEFORE operational booking/read heuristics:
+  // Handles queries like «كيف اضيف نفسي كسائق», «تقديم كسائق», «المستندات المطلوبة»,
+  // «حالة التوثيق», «كيف يعمل التطبيق بدون نت», or «كيف أحجز مقعد مشترك» accurately,
+  // while leaving live fare/bus-now/bare-area queries for P2–P4.
   const hasExplicitActionCommand = containsAny(norm, [
     /(احجز لي|احجز مقعد|الغاء|الغي|كنسل|خليني متاح|خليني مشغول|خليني غير متصل|عدل سعري|غير سعري|اقبل الطلب|ارفض الطلب|علم الاشعارات)/,
   ]);
-  const kbHits = searchKnowledgeBase(norm, audience, normalizeAssistantInput);
+  const kbHits = searchKnowledgeBase(norm, audience, nextFrame, normalizeAssistantInput);
   const topKbHit = kbHits[0];
   const isExplicitEducationalPhrase = containsAny(norm, [
-    /(شرح|كيف يعمل|كيف استخدم|كيف احجز|كيف اقدم|كيف اصير|كيف اشتكي|كيف ارفع|كيف اتواصل|ما هي|ايش هي|ما هو|ماهو|تقديم كسائق|انضمام كسائق|شروط السائق|شروط التوثيق|حاله التوثيق|المستندات المطلوبه|الاوراق المطلوبه|الوثائق المطلوبه|بدون انترنت|دون انترنت|اوفلاين|indexeddb|بطاقه تاكيد|بطاقات التاكيد|مسح السجل|حذف السجل|وين المحادث|اين المحادث|وين الاشعار|اين الاشعار|وين الشكاوي|اين الشكاوي|وين خريطه)/,
+    /(شرح|كيف يعمل|كيف استخدم|كيف احجز|كيف اقدم|كيف اصير|كيف اضيف|كيف اشتكي|كيف ارفع|كيف اتواصل|كيف تتحدد|ما هي|ايش هي|ما هو|ماهو|طريقه|تقديم كسائق|انضمام كسائق|اضيف نفسي|اضف نفسي|اضافه نفسي|احول حسابي لسائق|اسجل كابتن|اسجل كسائق|اصير سائق|شروط السائق|شروط التقديم|شروط الانضمام|شروط التوثيق|حاله التوثيق|المستندات المطلوبه|الاوراق المطلوبه|الوثائق المطلوبه|بدون انترنت|دون انترنت|اوفلاين|indexeddb|بطاقه تاكيد|بطاقات التاكيد|مسح السجل|حذف السجل|وين المحادث|اين المحادث|وين الاشعار|اين الاشعار|وين الشكاوي|اين الشكاوي|وين خريطه|اين خريطه|وين الخريطه)/,
+  ]);
+  const isOperationalFareQuery =
+    !isExplicitEducationalPhrase &&
+    containsAny(norm, [
+      /(بكم|كم السعر|كم سعر|كم يصير|كم بيكون|كم بيطلع|كم يطلع|كم ياخذ|كم التوصيل|كم المشوار)/,
+    ]);
+  const isOperationalBusNowQuery =
+    !isExplicitEducationalPhrase &&
+    (containsAny(norm, [
+      /(هل يوجد|هل فيه|هل في|يوجد|فيه|متوفر|متاح).*(باص|فاص|مقعد|خط|سائق)/,
+      /(باص|باصات|فاص|مقعد|مقاعد|خط|خطوط).*(الان|الحين|الي |من )/,
+    ]) ||
+      (/(باص|باصات|فاص|مقعد|مقاعد|خط|خطوط)/.test(norm) && Boolean(origin || destination)));
+  const isBareAreaOnly =
+    Boolean(origin || destination) &&
+    !isExplicitEducationalPhrase &&
+    norm
+      .split(/\s+/)
+      .filter((w) => w && !['من', 'الي', 'في', 'عن', 'على', 'ل'].includes(w)).length <= 2;
+  const isOperationalPersonalRead = containsAny(norm, [
+    /(طلباتي|طلبي|رحلاتي|رحلتي|حالتي|سعري الافتراضي|تسعيرتي|ارباحي|دخلي|كم سائق|سائقين متاحين|طلبات المقاعد|طلبات معلقه|احصائيات التشغيل)/,
   ]);
 
-  if (
-    topKbHit &&
+  const shouldRunP1Kb =
+    Boolean(topKbHit) &&
     !hasExplicitActionCommand &&
-    (topKbHit.score >= 68 || (isExplicitEducationalPhrase && topKbHit.score >= 42))
-  ) {
+    !isOperationalFareQuery &&
+    !isOperationalBusNowQuery &&
+    !isBareAreaOnly &&
+    !isOperationalPersonalRead &&
+    (topKbHit!.score >= 62 || (isExplicitEducationalPhrase && topKbHit!.score >= 40));
+
+  if (shouldRunP1Kb && topKbHit) {
     if (topKbHit.entry.id === 'capabilities_overview') {
       return buildRoleHelp(context, nextSlots);
     }
@@ -1815,8 +1848,8 @@ export function processAssistantTurn(params: {
     }
   }
 
-  // Secondary Knowledge Base catch for shorter valid informational queries (e.g., «توثيق», «شكوى», «جدولة»)
-  if (topKbHit && topKbHit.score >= 48 && !origin && !destination) {
+  // (P3) Secondary Knowledge Base catch for shorter valid informational queries (e.g., «توثيق», «شكوى», «جدولة»)
+  if (topKbHit && topKbHit.score >= 44 && !origin && !destination) {
     if (topKbHit.entry.id === 'capabilities_overview') {
       return buildRoleHelp(context, nextSlots);
     }
@@ -1840,14 +1873,17 @@ export function processAssistantTurn(params: {
     };
   }
 
-  // Safe Intent Disambiguation for short/colloquial/area-only phrasing
+  // (P4) Safe Intent Disambiguation for short/colloquial/area-only phrasing
   // (NEVER creates a fake booking or guesses missing prices/buses!)
   if (
-    nextSlots.originAreaName ||
-    nextSlots.destinationAreaName ||
-    hasNowWord ||
-    hasFareWord ||
-    hasBusOrRouteWord
+    origin ||
+    destination ||
+    (!isExplicitEducationalPhrase &&
+      (nextSlots.originAreaName ||
+        nextSlots.destinationAreaName ||
+        hasNowWord ||
+        hasFareWord ||
+        hasBusOrRouteWord))
   ) {
     if (context.role === 'passenger' || !context.isAuthenticated) {
       const disambig = buildSafeDisambiguationReply({
@@ -1870,6 +1906,62 @@ export function processAssistantTurn(params: {
       };
     }
     return buildNonPassengerRouteGuidance(context, nextSlots);
+  }
+
+  // (P5) Nearest-knowledge domain fallback BEFORE generic unknown/welcome card
+  const hasDomainKeyword = containsAny(norm, [
+    /(سائق|كابتن|سواق|اضيف نفسي|تسجيل|تقديم|انضمام|توثيق|مستند|وثائق|اوراق|باص|فاص|خط|مقعد|مشوار|توصيل|رحله|سعر|تسعيره|خريطه|محادث|دردش|اشعار|تنبيه|شكوي|شكوى|بلاغ|مجدول|موعد|انترنت|نت|اوفلاين|تاكيد|سجل|ملف شخصي)/,
+  ]);
+  if (hasDomainKeyword) {
+    const inferredEntryId = topKbHit?.entry.id
+      ? topKbHit.entry.id
+      : /(توثيق|اعتماد|ملف شخصي)/.test(norm)
+      ? 'driver_verification_status'
+      : /(مستند|وثائق|اوراق)/.test(norm)
+      ? 'driver_verification_docs'
+      : /(سائق|كابتن|سواق|اضيف|تقديم|انضمام|تسجيل)/.test(norm)
+      ? 'driver_apply'
+      : /(باص|فاص|خط|مقعد)/.test(norm)
+      ? 'shared_buses'
+      : /(سعر|تسعير)/.test(norm)
+      ? 'driver_pricing'
+      : /(خريطه)/.test(norm)
+      ? 'maps_availability'
+      : /(محادث|دردش)/.test(norm)
+      ? 'chats'
+      : /(اشعار|تنبيه)/.test(norm)
+      ? 'notifications'
+      : /(شكوي|شكوى|بلاغ)/.test(norm)
+      ? 'complaints'
+      : /(مجدول|موعد)/.test(norm)
+      ? 'scheduled_trips'
+      : /(نت|انترنت|اوفلاين)/.test(norm)
+      ? 'offline_first'
+      : /(تاكيد)/.test(norm)
+      ? 'confirmations'
+      : /(سجل)/.test(norm)
+      ? 'clear_history'
+      : 'individual_booking';
+
+    const fallbackEntry =
+      topKbHit?.entry || KNOWLEDGE_BASE_ENTRIES.find((e) => e.id === inferredEntryId);
+
+    if (fallbackEntry) {
+      const formatted = formatKnowledgeEntryReply(fallbackEntry, context);
+      return {
+        intent: 'help',
+        title: formatted.title,
+        replyText: formatted.replyText,
+        bullets: formatted.bullets,
+        clarifyingQuestion: formatted.clarifyingQuestion,
+        groundedSourceNote: formatted.groundedSourceNote,
+        freshness: formatted.freshness || (context.isOnline ? 'localCache' : 'liveUnavailable'),
+        nextSlots: syncSlotsWithFrame(
+          { ...nextSlots, lastIntent: 'help', awaitingSlot: undefined },
+          { ...nextFrame, lastTopicId: formatted.topicId || fallbackEntry.id }
+        ),
+      };
+    }
   }
 
   // Fallback: Explicitly state data is unavailable in the scoped context

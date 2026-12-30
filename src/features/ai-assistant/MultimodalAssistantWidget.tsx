@@ -869,7 +869,7 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
 
     const isGuideOrKnowledgeQuery = (): boolean => {
       if (
-        /(كيف|شرح|ما هي|ايش هي|ما هو|ماهو|ماذا تعرف|ما تعرف|ايش تعرف|وش تعرف|ما صلاحياتي|ايش صلاحياتي|وش صلاحياتي|صلاحياتي|مزايا|طريقه|دليل|بطاقه تاكيد|بطاقات التاكيد|مسح السجل|امسح السجل|حذف السجل|اوفلاين|دون انترنت|بدون انترنت|بدون نت|دون نت|indexeddb|توثيق|تقديم كسائق|انضمام كسائق|شروط السائق|المستندات المطلوبه|الاوراق المطلوبه|حاله التوثيق|والعوده|والرجعه|موضوع جديد|ابدا من جديد|مقعدين|راكبين|كم يصير|بكم يصير)/.test(
+        /(كيف|شرح|ما هي|ايش هي|ما هو|ماهو|ماذا تعرف|ما تعرف|ايش تعرف|وش تعرف|ما صلاحياتي|ايش صلاحياتي|وش صلاحياتي|صلاحياتي|مزايا|طريقه|دليل|بطاقه تاكيد|بطاقات التاكيد|مسح السجل|امسح السجل|حذف السجل|اوفلاين|دون انترنت|بدون انترنت|بدون نت|دون نت|indexeddb|توثيق|تقديم كسائق|انضمام كسائق|شروط التقديم|شروط الانضمام|شروط السائق|المستندات المطلوبه|الاوراق المطلوبه|حاله التوثيق|اضيف نفسي|اضف نفسي|اضافه نفسي|اسجل كابتن|اسجل كسائق|احول حسابي|اصير سائق|وين المحادث|اين المحادث|وين الاشعار|اين الاشعار|وين الشكاوي|اين الشكاوي|وين خريطه|اين خريطه|والعوده|والرجعه|موضوع جديد|ابدا من جديد|مقعدين|راكبين|كم يصير|بكم يصير)/.test(
           norm
         )
       ) {
@@ -880,8 +880,31 @@ export const MultimodalAssistantWidget: React.FC<MultimodalAssistantWidgetProps>
           norm
         );
       if (hasExplicitAction) return false;
-      const kbHits = searchKnowledgeBase(norm, resolveAssistantAudience(liveContext), normalizeAssistantInput);
-      return Boolean(kbHits[0] && kbHits[0].score >= 68);
+      const kbHits = searchKnowledgeBase(
+        norm,
+        resolveAssistantAudience(liveContext),
+        slots.frame,
+        normalizeAssistantInput
+      );
+      const topHit = kbHits[0];
+      if (!topHit) return false;
+      if (
+        [
+          'driver_apply',
+          'driver_verification_docs',
+          'driver_verification_status',
+          'offline_first',
+          'confirmations',
+          'clear_history',
+          'capabilities_overview',
+        ].includes(topHit.entry.id)
+      ) {
+        return topHit.score >= 44;
+      }
+      if (/(هل يوجد|هل فيه|يوجد باص|كم السعر|بكم|متاحين|اقرب)/.test(norm)) {
+        return false;
+      }
+      return topHit.score >= 62;
     };
 
     const pickProposalTool = (): { name: string; args: Record<string, unknown> } | null => {
