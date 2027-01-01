@@ -143,6 +143,23 @@ export const SharedRouteTrackerMap: React.FC<SharedRouteTrackerMapProps> = ({
       zoomControl: true,
     });
 
+    let isDisposed = false;
+    const internalMap = map as unknown as {
+      _mapPane?: HTMLElement;
+      _container?: HTMLElement;
+      _proxy?: HTMLElement;
+      _animatingZoom?: boolean;
+      _zoomAnimated?: boolean;
+      _onZoomTransitionEnd?: () => void;
+    };
+    const origOnZoomTransitionEnd = internalMap._onZoomTransitionEnd;
+    if (origOnZoomTransitionEnd) {
+      internalMap._onZoomTransitionEnd = function (this: typeof internalMap) {
+        if (isDisposed || !this._mapPane || !this._container) return;
+        return origOnZoomTransitionEnd.call(this);
+      };
+    }
+
     L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
       attribution: '&copy; OpenStreetMap',
       maxZoom: 18,
@@ -172,6 +189,14 @@ export const SharedRouteTrackerMap: React.FC<SharedRouteTrackerMapProps> = ({
 
     mapRef.current = map;
     return () => {
+      isDisposed = true;
+      map.stop();
+      if (internalMap._proxy && internalMap._onZoomTransitionEnd) {
+        L.DomEvent.off(internalMap._proxy, 'transitionend', internalMap._onZoomTransitionEnd, map);
+      }
+      internalMap._zoomAnimated = false;
+      internalMap._animatingZoom = false;
+      map.off();
       map.remove();
       mapRef.current = null;
       driverMarkerRef.current = null;

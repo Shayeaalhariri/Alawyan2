@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
 import { BellRing, Bus, ChevronLeft, Loader2, X } from 'lucide-react';
 import { AccountSuspendedScreen } from './components/AccountSuspendedScreen';
@@ -16,6 +16,13 @@ import { DashboardShell } from './components/DashboardShell';
 import { DriverRegistrationView } from './components/DriverRegistrationView';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { MultimodalAssistantWidget } from './features/ai-assistant';
+import {
+  MusafirErrorBoundary,
+  MusafirLazyScreen,
+  MusafirModeSwitch,
+  MusafirWelcomeBanner,
+  useMusafirTripMode,
+} from './modules/musafir';
 import { NotificationsCenterView } from './components/NotificationsCenterView';
 import { OnboardingForm } from './components/OnboardingForm';
 import { PolicyAndSettingsAdmin } from './components/PolicyAndSettingsAdmin';
@@ -165,6 +172,7 @@ async function resetAppCacheAndReload(): Promise<void> {
 function AppContent() {
   const isOnline = useOnlineStatus();
   const { theme, toggleTheme } = useTheme();
+  const { tripMode, setTripMode, bannerDismissed, dismissBanner } = useMusafirTripMode();
 
   const [authReady, setAuthReady] = useState(false);
   const [bootRetryKey, setBootRetryKey] = useState(0);
@@ -1081,6 +1089,7 @@ function AppContent() {
       activeSection={activeSection}
       onSelectSection={(sec) => {
         setShowSharedRoute(false);
+        setTripMode('local');
         setActiveSection(sec);
       }}
       isOnline={isOnline}
@@ -1090,7 +1099,37 @@ function AppContent() {
       theme={theme}
       onToggleTheme={toggleTheme}
     >
-      {showSharedRoute ? (
+      <div className="mb-3 space-y-2.5">
+        <MusafirModeSwitch tripMode={tripMode} onChange={setTripMode} />
+        {tripMode === 'local' && !bannerDismissed && (
+          <MusafirWelcomeBanner
+            onTryMusafir={() => setTripMode('musafir')}
+            onDismiss={dismissBanner}
+          />
+        )}
+      </div>
+      {tripMode === 'musafir' ? (
+        <MusafirErrorBoundary onSwitchToLocal={() => setTripMode('local')}>
+          <Suspense
+            fallback={
+              <div className="flex items-center justify-center gap-2 py-16 text-sm text-slate-600 dark:text-slate-300">
+                <Loader2 className="h-5 w-5 animate-spin text-teal-700 dark:text-teal-400" />
+                <span>جارٍ تحميل خدمة مسافر...</span>
+              </div>
+            }
+          >
+            <MusafirLazyScreen
+              currentUser={{
+                uid: profile.uid,
+                fullName: profile.fullName,
+                phone: profile.phone,
+              }}
+              isOnline={isOnline}
+              onSwitchToLocal={() => setTripMode('local')}
+            />
+          </Suspense>
+        </MusafirErrorBoundary>
+      ) : showSharedRoute ? (
         <SharedRoutePage
           currentUser={profile}
           myDriverRecord={myDriverRecord}

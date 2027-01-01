@@ -2922,6 +2922,319 @@ service cloud.firestore {
 
       allow delete: if isSuperAdmin();
     }
+
+    // =========================================================================
+    // [ISOLATED SCOPE] خدمة «مسافر» للنقل بين المحافظات (Musafir Module Only)
+    // Collections: musafirTrips, musafirBookings, musafirAuditLogs
+    // Zero-Regression: Does NOT modify any existing Aden local trip rules.
+    // =========================================================================
+
+    function isMusafirAdmin() {
+      return isSuperAdmin()
+        || hasModPermission('manage_drivers')
+        || hasModPermission('manage_users');
+    }
+
+    function isMusafirTripProviderOwner(tripData) {
+      return isSignedIn()
+        && 'ownerUid' in tripData
+        && tripData.ownerUid == request.auth.uid;
+    }
+
+    function isMusafirCurrency(currency) {
+      return currency in ['YER', 'SAR', 'USD'];
+    }
+
+    function isValidMusafirSeatCapacity(data) {
+      return data.seatsTotal is int
+        && data.seatsTotal >= 1
+        && data.seatsTotal <= 80
+        && data.seatsAvailable is int
+        && data.seatsAvailable >= 0
+        && data.seatsAvailable <= data.seatsTotal
+        && data.seats is list
+        && data.seats.size() <= 80
+        && (data.seats.size() == 0 || data.seats[0] is map);
+    }
+
+    function isValidMusafirTrip(data) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'providerId', 'originCityId', 'destinationCityId',
+          'departureDate', 'departureTime', 'currency', 'seatPrice',
+          'seatsTotal', 'seatsAvailable', 'seats',
+          'allowFullCharter', 'supportsParcels', 'parcelCount',
+          'isPublished', 'version', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerUid', 'providerId', 'providerName',
+          'originCityId', 'destinationCityId', 'departureDate', 'departureTime',
+          'vehicleCategory', 'vehicleModelLabel', 'plateNumber', 'bookingModel',
+          'currency', 'seatPrice', 'fullCharterPrice', 'fullCharterBookingId',
+          'commissionRate', 'seatsTotal', 'seatsAvailable', 'seats',
+          'allowFullCharter', 'supportsParcels', 'parcelCount',
+          'isPublished', 'version', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.ownerUid)
+        && isValidId(data.providerId)
+        && (!('providerName' in data) || (data.providerName is string && data.providerName.size() <= 120))
+        && data.originCityId is string && data.originCityId.size() >= 2 && data.originCityId.size() <= 60
+        && data.destinationCityId is string && data.destinationCityId.size() >= 2 && data.destinationCityId.size() <= 60
+        && data.departureDate is string && data.departureDate.size() == 10 && data.departureDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && data.departureTime is string && data.departureTime.size() >= 4 && data.departureTime.size() <= 8
+        && (!('vehicleCategory' in data) || data.vehicleCategory in ['sedan', 'suv_4wd', 'van_hiace', 'minibus_coaster', 'coach_bus'])
+        && (!('vehicleModelLabel' in data) || (data.vehicleModelLabel is string && data.vehicleModelLabel.size() <= 120))
+        && (!('plateNumber' in data) || (data.plateNumber is string && data.plateNumber.size() <= 40))
+        && (!('bookingModel' in data) || data.bookingModel in ['seat_fixed', 'seat_negotiable', 'full_vehicle_fixed', 'full_vehicle_negotiable', 'parcel_plus_seat'])
+        && isMusafirCurrency(data.currency)
+        && data.seatPrice is number && data.seatPrice >= 0 && data.seatPrice <= 10000000
+        && (!('fullCharterPrice' in data) || (data.fullCharterPrice is number && data.fullCharterPrice >= 0 && data.fullCharterPrice <= 100000000))
+        && (!('fullCharterBookingId' in data) || data.fullCharterBookingId == null || isValidId(data.fullCharterBookingId))
+        && (!('commissionRate' in data) || (data.commissionRate is number && data.commissionRate >= 0 && data.commissionRate <= 0.5))
+        && isValidMusafirSeatCapacity(data)
+        && data.allowFullCharter is bool
+        && data.supportsParcels is bool
+        && data.parcelCount is int && data.parcelCount >= 0 && data.parcelCount <= 1000
+        && data.isPublished is bool
+        && data.version is int && data.version >= 1
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMusafirFinancials(f) {
+      return f is map
+        && f.keys().hasAll([
+          'subtotalAmount', 'currency', 'collectedBy',
+          'commissionRate', 'commissionAmount', 'netProviderAmount',
+          'settlementStatus'
+        ])
+        && f.keys().hasOnly([
+          'subtotalAmount', 'currency', 'collectedBy',
+          'commissionRate', 'commissionAmount', 'netProviderAmount',
+          'settlementStatus'
+        ])
+        && isMusafirCurrency(f.currency)
+        && f.subtotalAmount is number && f.subtotalAmount >= 0 && f.subtotalAmount <= 100000000
+        && f.commissionRate is number && f.commissionRate >= 0 && f.commissionRate <= 0.5
+        && f.commissionAmount is number && f.commissionAmount >= 0 && f.commissionAmount <= f.subtotalAmount
+        && f.netProviderAmount is number && f.netProviderAmount >= 0 && f.netProviderAmount <= f.subtotalAmount
+        && (
+          (f.currency == 'YER'
+            && f.commissionAmount + f.netProviderAmount >= f.subtotalAmount - 1
+            && f.commissionAmount + f.netProviderAmount <= f.subtotalAmount + 1)
+          || (f.currency in ['SAR', 'USD']
+            && f.commissionAmount + f.netProviderAmount >= f.subtotalAmount - 0.02
+            && f.commissionAmount + f.netProviderAmount <= f.subtotalAmount + 0.02)
+        )
+        && f.collectedBy in ['platform', 'office', 'driver']
+        && f.settlementStatus in ['unsettled', 'settled', 'disputed'];
+    }
+
+    function isValidMusafirBooking(data) {
+      return data.keys().hasAll([
+          'tripId', 'providerOwnerUid', 'referenceCode', 'kind',
+          'customerType', 'channel', 'bookedByUserId', 'bookedByLabel',
+          'seatNumbers', 'financials', 'status', 'idempotencyKey',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'tripId', 'providerOwnerUid', 'referenceCode', 'kind',
+          'customerType', 'channel', 'bookedByUserId', 'bookedByLabel',
+          'seatNumbers', 'passenger', 'shipment', 'financials',
+          'status', 'idempotencyKey', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.tripId)
+        && isValidId(data.providerOwnerUid)
+        && data.referenceCode is string && data.referenceCode.size() >= 4 && data.referenceCode.size() <= 32
+        && data.kind in ['seat', 'full_vehicle', 'parcel']
+        && data.customerType in ['app_user', 'guest_visitor', 'walk_in', 'corporate_client']
+        && data.channel in ['app', 'office_walk_in']
+        && isValidId(data.bookedByUserId)
+        && data.bookedByLabel is string && data.bookedByLabel.size() >= 1 && data.bookedByLabel.size() <= 120
+        && data.seatNumbers is list && data.seatNumbers.size() <= 80
+        && (data.seatNumbers.size() == 0 || data.seatNumbers[0] is string)
+        && (!('passenger' in data) || data.passenger == null || data.passenger is map)
+        && (!('shipment' in data) || data.shipment == null || data.shipment is map)
+        && isValidMusafirFinancials(data.financials)
+        && data.status in ['confirmed', 'pending_negotiation', 'held', 'cancelled']
+        && data.idempotencyKey is string && data.idempotencyKey.size() >= 4 && data.idempotencyKey.size() <= 180
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMusafirAuditLog(data) {
+      return data.keys().hasAll([
+          'tripId', 'bookingId', 'providerOwnerUid', 'actorUid',
+          'action', 'opType', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'tripId', 'bookingId', 'providerOwnerUid', 'actorUid',
+          'action', 'opType', 'nextStatus', 'summary', 'createdAt'
+        ])
+        && isValidId(data.tripId)
+        && isValidId(data.bookingId)
+        && isValidId(data.providerOwnerUid)
+        && isValidId(data.actorUid)
+        && data.action in [
+          'booking_created', 'booking_cancelled',
+          'full_charter_locked', 'full_charter_unlocked',
+          'parcel_registered', 'parcel_cancelled',
+          'settlement_updated', 'sync_conflict', 'sync_succeeded'
+        ]
+        && data.opType in ['create_booking', 'cancel_booking', 'update_settlement']
+        && (!('nextStatus' in data) || data.nextStatus in ['unsettled', 'settled', 'disputed'])
+        && (!('summary' in data) || (data.summary is string && data.summary.size() <= 500))
+        && data.createdAt is timestamp;
+    }
+
+    // 1. Musafir Intercity Trips (read published; create/edit by owner or admin; atomic seat tx allowed)
+    match /musafirTrips/{tripId} {
+      allow get: if isValidId(tripId) && (
+        (resource == null && isSignedIn())
+        || (resource != null && (
+          existing().isPublished == true
+          || isMusafirTripProviderOwner(existing())
+          || isMusafirAdmin()
+        ))
+      );
+      allow list: if resource.data.isPublished == true
+        || isMusafirAdmin()
+        || (isSignedIn() && resource.data.ownerUid == request.auth.uid);
+
+      allow create: if isValidId(tripId)
+        && isVerifiedUser()
+        && isValidMusafirTrip(incoming())
+        && incoming().id == tripId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (isMusafirAdmin() || incoming().ownerUid == request.auth.uid);
+
+      allow update: if isValidId(tripId)
+        && isVerifiedUser()
+        && isValidMusafirTrip(incoming())
+        && incoming().id == existing().id
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action A: Owner or Admin updates trip metadata / publication / pricing
+          isMusafirAdmin()
+          || isMusafirTripProviderOwner(existing())
+          // Action B: Atomic runTransaction seat/charter/parcel lock by authenticated booking flow
+          || (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'seats', 'seatsAvailable', 'fullCharterBookingId',
+              'parcelCount', 'version', 'updatedAt'
+            ])
+            && incoming().version == existing().version + 1
+            && incoming().seatsTotal == existing().seatsTotal
+            && incoming().seatsAvailable >= 0
+            && incoming().seatsAvailable <= existing().seatsTotal
+            && incoming().parcelCount >= 0
+          )
+        );
+
+      allow delete: if isValidId(tripId)
+        && (isMusafirAdmin() || isMusafirTripProviderOwner(existing()));
+    }
+
+    // 2. Musafir Bookings (PII isolated to booker / provider owner / admin; strict commission & settlement anti-tampering)
+    match /musafirBookings/{bookingId} {
+      allow get: if isValidId(bookingId) && isSignedIn() && (
+        resource == null
+        || existing().bookedByUserId == request.auth.uid
+        || existing().providerOwnerUid == request.auth.uid
+        || isMusafirAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.bookedByUserId == request.auth.uid
+        || resource.data.providerOwnerUid == request.auth.uid
+        || isMusafirAdmin()
+      );
+
+      allow create: if isValidId(bookingId)
+        && isVerifiedUser()
+        && isValidMusafirBooking(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/musafirTrips/$(incoming().tripId))
+        && get(/databases/$(database)/documents/musafirTrips/$(incoming().tripId)).data.ownerUid == incoming().providerOwnerUid
+        && (
+          isMusafirAdmin()
+          || (
+            incoming().bookedByUserId == request.auth.uid
+            && incoming().financials.settlementStatus == 'unsettled'
+            && (
+              !('commissionRate' in get(/databases/$(database)/documents/musafirTrips/$(incoming().tripId)).data)
+              || incoming().financials.commissionRate == get(/databases/$(database)/documents/musafirTrips/$(incoming().tripId)).data.commissionRate
+            )
+            && (
+              incoming().channel == 'app'
+              || (
+                incoming().channel == 'office_walk_in'
+                && incoming().providerOwnerUid == request.auth.uid
+              )
+            )
+          )
+        );
+
+      allow update: if isValidId(bookingId)
+        && isVerifiedUser()
+        && isValidMusafirBooking(incoming())
+        && incoming().tripId == existing().tripId
+        && incoming().providerOwnerUid == existing().providerOwnerUid
+        && incoming().bookedByUserId == existing().bookedByUserId
+        && incoming().idempotencyKey == existing().idempotencyKey
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action A: Cancel booking (never touches commissionAmount or settlementStatus)
+          (
+            existing().status != 'cancelled'
+            && incoming().status == 'cancelled'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            && (
+              existing().bookedByUserId == request.auth.uid
+              || existing().providerOwnerUid == request.auth.uid
+              || isMusafirAdmin()
+            )
+          )
+          // Action B: Financial settlement transition strictly restricted to authorized admin
+          || (
+            isMusafirAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['financials', 'updatedAt'])
+            && incoming().financials.currency == existing().financials.currency
+            && incoming().financials.subtotalAmount == existing().financials.subtotalAmount
+            && incoming().financials.commissionRate == existing().financials.commissionRate
+            && incoming().financials.commissionAmount == existing().financials.commissionAmount
+            && incoming().financials.netProviderAmount == existing().financials.netProviderAmount
+            && incoming().financials.collectedBy == existing().financials.collectedBy
+            && incoming().financials.settlementStatus in ['unsettled', 'settled', 'disputed']
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // 3. Musafir Audit Logs (append-only; read strictly by admin or owning provider)
+    match /musafirAuditLogs/{logId} {
+      allow get: if isValidId(logId) && (
+        isMusafirAdmin()
+        || (isSignedIn() && existing().providerOwnerUid == request.auth.uid)
+      );
+      allow list: if isMusafirAdmin()
+        || (isSignedIn() && resource.data.providerOwnerUid == request.auth.uid);
+
+      allow create: if isValidId(logId)
+        && isVerifiedUser()
+        && isValidMusafirAuditLog(incoming())
+        && incoming().actorUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && exists(/databases/$(database)/documents/musafirTrips/$(incoming().tripId))
+        && get(/databases/$(database)/documents/musafirTrips/$(incoming().tripId)).data.ownerUid == incoming().providerOwnerUid;
+
+      allow update, delete: if false;
+    }
   }
 }
 

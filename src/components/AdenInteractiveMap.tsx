@@ -198,6 +198,25 @@ export const AdenInteractiveMap: React.FC<AdenInteractiveMapProps> = ({
       zoomControl: true,
     });
 
+    // Guard Leaflet's 250ms zoom-transition end callback so it never reads _leaflet_pos
+    // if the map container is unmounted mid-zoom (e.g., switching tabs rapidly).
+    let isDisposed = false;
+    const internalMap = map as unknown as {
+      _mapPane?: HTMLElement;
+      _container?: HTMLElement;
+      _proxy?: HTMLElement;
+      _animatingZoom?: boolean;
+      _zoomAnimated?: boolean;
+      _onZoomTransitionEnd?: () => void;
+    };
+    const origOnZoomTransitionEnd = internalMap._onZoomTransitionEnd;
+    if (origOnZoomTransitionEnd) {
+      internalMap._onZoomTransitionEnd = function (this: typeof internalMap) {
+        if (isDisposed || !this._mapPane || !this._container) return;
+        return origOnZoomTransitionEnd.call(this);
+      };
+    }
+
     // Unified tile URL without rotating {s} subdomains so pre-downloaded CacheStorage tiles always hit offline
     const osmLayer = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
       attribution: '&copy; OpenStreetMap contributors',
@@ -241,6 +260,14 @@ export const AdenInteractiveMap: React.FC<AdenInteractiveMapProps> = ({
     dynamicLayerRef.current = dynamicGroup;
 
     return () => {
+      isDisposed = true;
+      map.stop();
+      if (internalMap._proxy && internalMap._onZoomTransitionEnd) {
+        L.DomEvent.off(internalMap._proxy, 'transitionend', internalMap._onZoomTransitionEnd, map);
+      }
+      internalMap._zoomAnimated = false;
+      internalMap._animatingZoom = false;
+      map.off();
       map.remove();
       mapRef.current = null;
     };

@@ -17,6 +17,16 @@ import { GoogleGenAI } from '@google/genai';
 import { getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
 import { attachAssistantLiveBridge } from './server/assistantLiveBridge.ts';
+import {
+  authorizeMusafirKycDownload,
+  buildMusafirAuditEvent,
+  hasUnsafeMediaKeyChars,
+  isMusafirTravelDocKey,
+  MUSAFIR_PRESIGN_TTL_SECONDS,
+  resolveMusafirCallerRole,
+  type MusafirBookingRecord,
+  type MusafirTripRecord,
+} from './server/musafirMediaAuth.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -227,6 +237,62 @@ async function firestoreGetDocAsUser(
     return parsed;
   } catch {
     return null;
+  }
+}
+
+async function firestoreRunQueryAsUser(
+  collectionId: string,
+  fieldPath: string,
+  stringEquals: string,
+  idToken: string
+): Promise<Array<Record<string, unknown>>> {
+  if (!idToken || !collectionId || !fieldPath || !stringEquals) return [];
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    firebaseConfig.projectId
+  )}/databases/${encodeURIComponent(FIRESTORE_DATABASE_ID)}/documents:runQuery`;
+
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId }],
+          where: {
+            fieldFilter: {
+              field: { fieldPath },
+              op: 'EQUAL',
+              value: { stringValue: stringEquals },
+            },
+          },
+          limit: 200,
+        },
+      }),
+    });
+    if (!res.ok) return [];
+    const rows = (await res.json()) as Array<{
+      document?: { name?: string; fields?: Record<string, Record<string, unknown>> };
+    }>;
+    if (!Array.isArray(rows)) return [];
+    const docs: Array<Record<string, unknown>> = [];
+    for (const row of rows) {
+      if (!row?.document?.fields) continue;
+      const parsed: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(row.document.fields)) {
+        parsed[k] = parseFirestoreValue(v);
+      }
+      if (typeof row.document.name === 'string' && !parsed.id) {
+        const parts = row.document.name.split('/');
+        parsed.id = parts[parts.length - 1];
+      }
+      docs.push(parsed);
+    }
+    return docs;
+  } catch {
+    return [];
   }
 }
 
@@ -982,11 +1048,128 @@ async function startServer() {
       const decoded = req.decodedUser!;
       const idToken = getBearerIdToken(req);
       const body = req.body as Record<string, unknown>;
-      const rawKey = String(body?.key || '').trim();
-      const parsed = parseMediaKey(rawKey);
-      if (!parsed) {
+      // Strictly never trust client-supplied ownerUid or role from body/query.
+      const untrimmedKey = typeof body?.key === 'string' ? body.key : '';
+      const rawKey = untrimmedKey.trim();
+
+      if (!rawKey || untrimmedKey !== rawKey || hasUnsafeMediaKeyChars(untrimmedKey)) {
+        if (rawKey.startsWith('kyc/') || untrimmedKey.startsWith('kyc/')) {
+          const auditEvent = buildMusafirAuditEvent({
+            uid: decoded.uid,
+            decision: {
+              allowed: false,
+              status: 400,
+              role: 'passenger',
+              reason: 'invalid_or_traversal_key',
+              fileKey: untrimmedKey,
+            },
+          });
+          console.info(JSON.stringify(auditEvent));
+        }
         res.status(400).json({ error: 'مرجع الملف غير صالح.' });
         return;
+      }
+
+      const parsed = parseMediaKey(rawKey);
+      if (!parsed) {
+        if (rawKey.startsWith('kyc/')) {
+          const auditEvent = buildMusafirAuditEvent({
+            uid: decoded.uid,
+            decision: {
+              allowed: false,
+              status: 400,
+              role: 'passenger',
+              reason: 'invalid_or_traversal_key',
+              fileKey: rawKey,
+            },
+          });
+          console.info(JSON.stringify(auditEvent));
+        }
+        res.status(400).json({ error: 'مرجع الملف غير صالح.' });
+        return;
+      }
+
+      // Isolated strict authorization branch for Musafir travel KYC documents (kyc/{ownerUid}/...)
+      // Preserves existing authorization logic for avatar, vehicle, chat-image, and non-Musafir driver KYC.
+      if (parsed.category === 'kyc') {
+        const staff = await getCallerStaffPermissions(decoded, idToken);
+        const userDoc = staff.isSuperAdmin
+          ? null
+          : await firestoreGetDocAsUser(`users/${decoded.uid}`, idToken);
+        const caller = resolveMusafirCallerRole({
+          tokenRole: (decoded as Record<string, unknown>).role,
+          userDoc,
+          isSuperAdmin: staff.isSuperAdmin,
+        });
+
+        if (isMusafirTravelDocKey(rawKey) || caller.role === 'musafir_provider') {
+          const decision = await authorizeMusafirKycDownload({
+            rawKey,
+            callerUid: decoded.uid,
+            callerRole: caller.role,
+            isAdmin: caller.isAdmin,
+            fetchProviderBookings: async (providerUid) =>
+              (await firestoreRunQueryAsUser(
+                'musafirBookings',
+                'providerOwnerUid',
+                providerUid,
+                idToken
+              )) as MusafirBookingRecord[],
+            fetchTripById: async (tripId) =>
+              (await firestoreGetDocAsUser(
+                `musafirTrips/${tripId}`,
+                idToken
+              )) as MusafirTripRecord | null,
+            fetchProviderTrips: async (providerUid) =>
+              (await firestoreRunQueryAsUser(
+                'musafirTrips',
+                'ownerUid',
+                providerUid,
+                idToken
+              )) as MusafirTripRecord[],
+          });
+
+          const auditEvent = buildMusafirAuditEvent({
+            uid: decoded.uid,
+            decision,
+          });
+          console.info(JSON.stringify(auditEvent));
+
+          if (!decision.allowed) {
+            res.status(decision.status).json({
+              error:
+                decision.status === 400
+                  ? 'مرجع الوثيقة غير صالح.'
+                  : 'لا تملك صلاحية معاينة هذه الوثيقة.',
+            });
+            return;
+          }
+
+          try {
+            const client = getB2S3Client(b2);
+            const ttlSeconds = decision.ttlSeconds ?? MUSAFIR_PRESIGN_TTL_SECONDS;
+            const cmd = new GetObjectCommand({
+              Bucket: b2.bucket,
+              Key: decision.fileKey,
+              ResponseCacheControl: 'no-store',
+              ResponseContentDisposition: 'inline',
+            });
+            const url = await getSignedUrl(client, cmd, {
+              expiresIn: ttlSeconds,
+            });
+            res.json({
+              ok: true,
+              key: decision.fileKey,
+              url,
+              intent: 'view',
+              expiresInSeconds: ttlSeconds,
+            });
+          } catch (err) {
+            console.error('B2 presign download failed:', err instanceof Error ? err.message : err);
+            res.status(502).json({ error: 'تعذر إنشاء رابط العرض المؤقت للوثيقة.' });
+          }
+          return;
+        }
       }
 
       const allowed = await isAuthorizedForMediaAction({

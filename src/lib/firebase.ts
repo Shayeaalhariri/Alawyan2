@@ -1,6 +1,7 @@
 import { initializeApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
 import {
+  disableNetwork,
   doc,
   enableNetwork,
   getDocFromServer,
@@ -15,12 +16,10 @@ const app = initializeApp(firebaseConfig);
 export const db = initializeFirestore(
   app,
   {
-    // Force reliable HTTP long-polling with shorter timeout so proxied/iframe/restricted
-    // networks do not drop the initial WebChannel stream with [code=unavailable].
+    // Force HTTPS long-polling so proxied/sandboxed iframes don't fail the initial
+    // WebChannel handshake and log "Could not reach Cloud Firestore backend (unavailable)".
     experimentalForceLongPolling: true,
-    experimentalLongPollingOptions: {
-      timeoutSeconds: 20,
-    },
+    ignoreUndefinedProperties: true,
     localCache: persistentLocalCache({
       tabManager: persistentMultipleTabManager(),
     }),
@@ -29,6 +28,12 @@ export const db = initializeFirestore(
 );
 
 if (typeof window !== 'undefined') {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    void disableNetwork(db).catch(() => {});
+  }
+  window.addEventListener('offline', () => {
+    void disableNetwork(db).catch(() => {});
+  });
   window.addEventListener('online', () => {
     void enableNetwork(db).catch(() => {});
   });
