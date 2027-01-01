@@ -721,6 +721,13 @@ export type NotificationType =
   | 'schedule_accepted'
   | 'schedule_reminder'
   | 'chat_message'
+  | 'musafir_inquiry_message'
+  | 'musafir_booking_new'
+  | 'musafir_booking_accepted'
+  | 'musafir_booking_rejected'
+  | 'musafir_transfer_submitted'
+  | 'musafir_transfer_confirmed'
+  | 'musafir_booking_timeout'
   | 'complaint_new'
   | 'complaint_updated'
   | 'admin_broadcast'
@@ -740,6 +747,13 @@ export const NOTIFICATION_TYPE_LABELS: Record<NotificationType, string> = {
   schedule_accepted: 'قبول مشوار مجدول',
   schedule_reminder: 'تذكير بموعد مشوار',
   chat_message: 'رسالة محادثة جديدة',
+  musafir_inquiry_message: 'استفسار رحلة — مسافر',
+  musafir_booking_new: 'حجز جديد — مسافر',
+  musafir_booking_accepted: 'قبول مبدئي وبانتظار التحويل',
+  musafir_booking_rejected: 'رفض طلب حجز — مسافر',
+  musafir_transfer_submitted: 'إرسال بيانات حوالة مالية',
+  musafir_transfer_confirmed: 'تأكيد التحويل المالي والحجز',
+  musafir_booking_timeout: 'إلغاء تلقائي لانتهاء مهلة الدفع',
   complaint_new: 'شكوى أو بلاغ جديد',
   complaint_updated: 'تحديث حالة الشكوى',
   admin_broadcast: 'تنبيه إداري عام',
@@ -757,6 +771,9 @@ export interface NotificationRecord {
   body: string;
   targetSection: string;
   targetEntityId: string;
+  inquiryThreadId?: string;
+  tripId?: string;
+  providerId?: string;
   isRead: boolean;
   readAt: string;
   isBroadcast: boolean;

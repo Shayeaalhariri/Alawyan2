@@ -49,12 +49,30 @@ export type BookingKind = 'seat' | 'full_vehicle' | 'parcel';
 export type BookingStatus =
   | 'confirmed'
   | 'pending_negotiation'
+  | 'awaiting_payment'
   | 'held'
   | 'departed'
   | 'transferred'
   | 'no_show'
   | 'rejected'
-  | 'cancelled';
+  | 'cancelled'
+  | 'cancelled_payment_timeout';
+
+export type BookingPaymentStatus =
+  | 'unpaid'
+  | 'awaiting_payment'
+  | 'submitted'
+  | 'confirmed'
+  | 'timed_out';
+
+export interface MusafirBankAccount {
+  id: string;
+  bankName: string;
+  accountNumber: string;
+  beneficiaryName?: string;
+  note?: string;
+  isActive: boolean;
+}
 
 export type MusafirFilterTab = 'all' | 'agency' | 'personal_bus' | 'private_car';
 
@@ -155,6 +173,8 @@ export interface MusafirProvider {
   lockedUntilDate?: string;
   lockedAt?: string;
   lockedByLabel?: string;
+  banks?: MusafirBankAccount[];
+  defaultPaymentDeadlineMinutes?: number;
   notes?: string;
 }
 
@@ -215,6 +235,7 @@ export interface MusafirCreateTripInput {
   commissionMode?: CommissionMode;
   commissionValue?: number;
   commissionCurrency?: CurrencyCode;
+  paymentDeadlineMinutes?: number;
   notes?: string;
 }
 
@@ -246,6 +267,7 @@ export interface MusafirUpdateTripInput {
   commissionMode?: CommissionMode;
   commissionValue?: number;
   commissionCurrency?: CurrencyCode;
+  paymentDeadlineMinutes?: number;
   notes?: string;
 }
 
@@ -298,6 +320,7 @@ export interface MusafirTrip {
   commissionMode?: CommissionMode;
   commissionValue?: number;
   commissionCurrency?: CurrencyCode;
+  paymentDeadlineMinutes?: number;
   dataSource?: 'cloud' | 'local' | 'sandbox';
   cloudSyncStatus?: 'synced' | 'pending' | 'failed';
   cloudSyncError?: string;
@@ -540,6 +563,17 @@ export interface MusafirBooking {
   noShowRefundAmount?: number;
   inquiryThreadId?: string;
   requiredDocumentType?: RequiredDocumentType;
+  normalizedPhone?: string;
+  paymentStatus?: BookingPaymentStatus;
+  paymentDeadlineMinutes?: number;
+  paymentDeadlineAt?: string;
+  transferReference?: string;
+  transferReceipt?: MusafirTravelDocumentMeta;
+  transferSubmittedAt?: string;
+  paymentConfirmedAt?: string;
+  paymentConfirmedBy?: string;
+  banksSnapshot?: MusafirBankAccount[];
+  cancelledReason?: string;
 }
 
 export interface MusafirManifest {
@@ -597,6 +631,7 @@ export interface MusafirManifest {
 export type AuditLogAction =
   | 'booking_created'
   | 'booking_cancelled'
+  | 'booking_seats_updated'
   | 'booking_accepted'
   | 'booking_rejected'
   | 'booking_transferred'
@@ -643,6 +678,10 @@ export type AuditLogAction =
   | 'inquiry_access_denied'
   | 'inquiry_cloud_sync_failed'
   | 'inquiry_owner_mismatch'
+  | 'payment_transfer_submitted'
+  | 'payment_transfer_confirmed'
+  | 'booking_cancelled_payment_timeout'
+  | 'provider_bank_updated'
   | 'sync_conflict'
   | 'sync_succeeded'
   | 'demo_reset';
@@ -677,6 +716,7 @@ export type OutboxOperationType =
   | 'delete_trip'
   | 'create_booking'
   | 'cancel_booking'
+  | 'update_booking_seats'
   | 'update_settlement'
   | 'upload_document'
   | 'sync_ledger_entry'
@@ -708,7 +748,8 @@ export interface MusafirOutboxItem {
     | 'CAPACITY_CONFLICT'
     | 'VERSION_CONFLICT'
     | 'PERMISSION_DENIED'
-    | 'OWNER_UID_MISMATCH';
+    | 'OWNER_UID_MISMATCH'
+    | 'DUPLICATE_PHONE_BOOKING';
   conflictingSeats?: string[];
   lastError?: string;
 }
@@ -746,6 +787,7 @@ export interface MusafirAtomicBookingInput {
   inquiryThreadId?: string;
   requiredDocumentType?: RequiredDocumentType;
   providedDocumentTypes?: TravelDocumentType[];
+  tripSnapshot?: MusafirTrip;
 }
 
 export type MusafirAtomicBookingResult =
@@ -764,9 +806,11 @@ export type MusafirAtomicBookingResult =
         | 'FULL_CHARTER_ALREADY_BOOKED'
         | 'PARCEL_NOT_SUPPORTED'
         | 'VALIDATION_ERROR'
-        | 'VERSION_CONFLICT';
+        | 'VERSION_CONFLICT'
+        | 'DUPLICATE_PHONE_BOOKING';
       message: string;
       conflictingSeats?: string[];
+      existingBookingRef?: string;
     };
 
 export const PROVIDER_TYPE_LABELS: Record<ProviderType, string> = {
@@ -823,6 +867,7 @@ export const SETTLEMENT_STATUS_LABELS: Record<SettlementStatus, string> = {
 export const AUDIT_ACTION_LABELS: Record<AuditLogAction, string> = {
   booking_created: 'إنشاء حجز مقعد',
   booking_cancelled: 'إلغاء حجز مقعد',
+  booking_seats_updated: 'تعديل مقاعد حجز قائم',
   booking_accepted: 'قبول طلب حجز',
   booking_rejected: 'رفض طلب حجز',
   booking_transferred: 'تحويل حجز إلى رحلة أخرى',
@@ -869,6 +914,10 @@ export const AUDIT_ACTION_LABELS: Record<AuditLogAction, string> = {
   inquiry_access_denied: 'رفض وصول غير مصرّح به للاستفسارات',
   inquiry_cloud_sync_failed: 'تعذّر مزامنة رسالة استفسار مع السحابة',
   inquiry_owner_mismatch: 'عدم تطابق معرّف المكتب (providerOwnerUid) في الاستفسار',
+  payment_transfer_submitted: 'إرسال بيانات التحويل المالي من الراكب',
+  payment_transfer_confirmed: 'تأكيد استلام التحويل المالي والحجز',
+  booking_cancelled_payment_timeout: 'إلغاء تلقائي لانتهاء مهلة التحويل المالي',
+  provider_bank_updated: 'تحديث الحسابات البنكية ومهلة الدفع للمكتب',
   sync_conflict: 'تعارض سعة أثناء المزامنة',
   sync_succeeded: 'اكتمال مزامنة سحابية',
   demo_reset: 'إعادة ضبط البيانات التجريبية',
@@ -889,12 +938,22 @@ export const COMMISSION_MODE_LABELS: Record<CommissionMode, string> = {
 export const BOOKING_STATUS_LABELS: Record<BookingStatus, string> = {
   confirmed: 'مؤكد',
   pending_negotiation: 'بانتظار القبول / تفاوض',
+  awaiting_payment: 'تم الحجز مبدئياً — بانتظار التحويل المالي',
   held: 'معلق مؤقتاً',
   departed: 'تم الانطلاق',
   transferred: 'محوّل لرحلة أخرى',
   no_show: 'لم يحضر (No-Show)',
   rejected: 'مرفوض',
   cancelled: 'ملغي',
+  cancelled_payment_timeout: 'ملغي تلقائياً لانتهاء مهلة الدفع',
+};
+
+export const BOOKING_PAYMENT_STATUS_LABELS: Record<BookingPaymentStatus, string> = {
+  unpaid: 'غير مدفوع',
+  awaiting_payment: 'بانتظار التحويل',
+  submitted: 'تم إرسال الحوالة (بانتظار تأكيد المكتب)',
+  confirmed: 'تم تأكيد التحويل المالي',
+  timed_out: 'انتهت مهلة التحويل',
 };
 
 export const PAYMENT_METHOD_LABELS: Record<PaymentMethod, string> = {

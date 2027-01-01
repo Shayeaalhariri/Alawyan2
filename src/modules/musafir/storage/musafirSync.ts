@@ -39,9 +39,16 @@ export type CloudCommitResult =
   | { ok: true; serverVersion: number; alreadyProcessed?: boolean }
   | {
       ok: false;
-      code: 'CAPACITY_CONFLICT' | 'VERSION_CONFLICT' | 'PERMISSION_DENIED' | 'NETWORK_UNAVAILABLE';
+      code:
+        | 'CAPACITY_CONFLICT'
+        | 'VERSION_CONFLICT'
+        | 'PERMISSION_DENIED'
+        | 'OWNER_UID_MISMATCH'
+        | 'DUPLICATE_PHONE_BOOKING'
+        | 'NETWORK_UNAVAILABLE';
       message: string;
       conflictingSeats?: string[];
+      existingBookingRef?: string;
     };
 
 export interface MusafirCloudAdapter {
@@ -90,22 +97,92 @@ export function createFirestoreMusafirAdapter(): MusafirCloudAdapter {
           `aud_${op.opId}`,
         );
 
+        if (op.type === 'create_booking' && op.bookingKind !== 'parcel') {
+          const payloadNormPhone = String(op.payload.normalizedPhone ?? '').trim();
+          if (payloadNormPhone) {
+            try {
+              const dupQuery = firestore.query(
+                firestore.collection(db, MUSAFIR_CLOUD_COLLECTIONS.bookings),
+                firestore.where('tripId', '==', op.tripId),
+                firestore.where('normalizedPhone', '==', payloadNormPhone),
+              );
+              const dupSnap = await firestore.getDocs(dupQuery);
+              const activeDup = dupSnap.docs.find((d) => {
+                if (d.id === op.bookingId) return false;
+                const data = d.data() as { status?: string; kind?: string };
+                return (
+                  data.kind !== 'parcel' &&
+                  data.status !== 'cancelled' &&
+                  data.status !== 'rejected'
+                );
+              });
+              if (activeDup) {
+                const ref = String(
+                  (activeDup.data() as { referenceCode?: string }).referenceCode ?? activeDup.id,
+                );
+                return {
+                  ok: false,
+                  code: 'DUPLICATE_PHONE_BOOKING',
+                  existingBookingRef: ref,
+                  message: `DUPLICATE_PHONE_BOOKING: يوجد حجز نشط على السحابة بنفس رقم الهاتف لهذه الرحلة (مرجع الحجز السابق: ${ref}).`,
+                };
+              }
+            } catch {
+              // Ignore missing index or restricted read permissions during pre-check;
+              // the transaction below still surfaces real PERMISSION_DENIED / OWNER_UID_MISMATCH errors.
+            }
+          }
+        }
+
         const txResult = await firestore.runTransaction(db, async (tx) => {
           const tripSnap = await tx.get(tripRef);
           const bookingSnap = await tx.get(bookingRef);
 
           if (op.type === 'create_booking') {
-            if (bookingSnap.exists() && bookingSnap.data()?.idempotencyKey === op.idempotencyKey) {
+            if (bookingSnap.exists()) {
+              const existingData = bookingSnap.data() as {
+                idempotencyKey?: string;
+                status?: string;
+                providerOwnerUid?: string;
+              };
+              if (
+                existingData?.idempotencyKey === op.idempotencyKey ||
+                (existingData?.status === 'confirmed' && op.payload.status === 'confirmed')
+              ) {
+                return {
+                  ok: true as const,
+                  serverVersion: Number(tripSnap.data()?.version ?? 1),
+                  alreadyProcessed: true,
+                };
+              }
+              const existingOwner = String(existingData?.providerOwnerUid ?? '').trim();
+              const payloadOwner = String(op.payload.providerOwnerUid ?? '').trim();
+              if (existingOwner && payloadOwner && existingOwner !== payloadOwner) {
+                return {
+                  ok: false as const,
+                  code: 'OWNER_UID_MISMATCH' as const,
+                  message: `OWNER_UID_MISMATCH: عدم تطابق providerOwnerUid مع الوثيقة السحابية للحجز (${payloadOwner.slice(0, 8)} ≠ ${existingOwner.slice(0, 8)}).`,
+                };
+              }
+              if (existingData?.status === 'cancelled' || existingData?.status === 'rejected') {
+                return {
+                  ok: false as const,
+                  code: 'VERSION_CONFLICT' as const,
+                  message: 'الحجز ملغي أو مرفوض سحابياً بالفعل.',
+                };
+              }
               return {
-                ok: true as const,
-                serverVersion: Number(tripSnap.data()?.version ?? 1),
-                alreadyProcessed: true,
+                ok: false as const,
+                code: 'PERMISSION_DENIED' as const,
+                message:
+                  'PERMISSION_DENIED: الحجز موجود سحابياً بالفعل، وقواعد firestore.rules الحالية تسمح للمكتب بتحديث status إلى cancelled فقط دون confirmed. حُفظ القبول محلياً في IndexedDB وOutbox.',
               };
             }
 
             if (tripSnap.exists()) {
               const serverTrip = tripSnap.data() as {
                 ownerUid?: string;
+                providerId?: string;
                 version?: number;
                 seatsTotal?: number;
                 fullCharterBookingId?: string | null;
@@ -114,7 +191,24 @@ export function createFirestoreMusafirAdapter(): MusafirCloudAdapter {
               };
               const serverSeats = serverTrip.seats ?? [];
               const serverVersion = Number(serverTrip.version ?? 1);
-              const providerOwnerUid = serverTrip.ownerUid ?? auth.currentUser!.uid;
+              const serverOwnerUid = String(serverTrip.ownerUid ?? '').trim();
+              const payloadOwnerUid = String(op.payload.providerOwnerUid ?? '').trim();
+              const serverProviderId = String(serverTrip.providerId ?? '').trim();
+              const payloadProviderId = String(op.payload.providerId ?? '').trim();
+
+              if (serverOwnerUid && payloadOwnerUid && serverOwnerUid !== payloadOwnerUid) {
+                return {
+                  ok: false as const,
+                  code: 'OWNER_UID_MISMATCH' as const,
+                  message: `عدم تطابق providerOwnerUid بين الحجز المحلي والرحلة على الخادم (${payloadOwnerUid.slice(0, 8)} ≠ ${serverOwnerUid.slice(0, 8)}).`,
+                };
+              }
+              if (serverProviderId && payloadProviderId && serverProviderId !== payloadProviderId) {
+                // Soft reconcile: server is source of truth for providerId and ownerUid
+              }
+
+              const providerOwnerUid = serverOwnerUid || payloadOwnerUid || auth.currentUser!.uid;
+              const resolvedProviderId = serverProviderId || payloadProviderId || null;
               const serverTimestamp = firestore.serverTimestamp();
               let nextSeats = serverSeats;
               let nextParcelCount = Number(serverTrip.parcelCount ?? 0);
@@ -184,6 +278,7 @@ export function createFirestoreMusafirAdapter(): MusafirCloudAdapter {
 
               tx.set(bookingRef, {
                 tripId: op.tripId,
+                providerId: resolvedProviderId,
                 providerOwnerUid,
                 referenceCode: op.payload.referenceCode,
                 kind: op.payload.kind,
@@ -200,6 +295,9 @@ export function createFirestoreMusafirAdapter(): MusafirCloudAdapter {
                 },
                 status: op.payload.status,
                 documents: op.payload.documents ?? null,
+                inquiryThreadId: op.payload.inquiryThreadId ?? null,
+                requiredDocumentType: op.payload.requiredDocumentType ?? null,
+                normalizedPhone: op.payload.normalizedPhone ?? null,
                 idempotencyKey: op.idempotencyKey,
                 createdAt: serverTimestamp,
                 updatedAt: serverTimestamp,
@@ -314,19 +412,20 @@ export function createFirestoreMusafirAdapter(): MusafirCloudAdapter {
 
         return txResult;
       } catch (error) {
-        const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+        const raw = error instanceof Error ? error.message : String(error);
+        const msg = raw.toLowerCase();
         if (msg.includes('permission-denied') || msg.includes('missing or insufficient permissions')) {
           return {
             ok: false,
             code: 'PERMISSION_DENIED',
             message:
-              'قواعد firestore.rules الحالية لا تسمح بعد بالكتابة إلى مجموعات musafirTrips المستقلة. ستبقى العملية محفوظة بأمان في الطابور المحلي.',
+              'PERMISSION_DENIED: رفضت قواعد firestore.rules الحالية إرسال الحجز إلى musafirBookings — بقي الحجز محفوظاً محلياً في Outbox.',
           };
         }
         return {
           ok: false,
           code: 'NETWORK_UNAVAILABLE',
-          message: 'تعذّر الوصول إلى الخادم السحابي الآن؛ سيُعاد إرسال العملية تلقائياً لاحقاً.',
+          message: `NETWORK_UNAVAILABLE: تعذّر الوصول إلى الخادم السحابي الآن (${raw || 'خطأ شبكة'}). سيُعاد الإرسال تلقائياً أو يدوياً من Outbox.`,
         };
       }
     },
@@ -345,6 +444,7 @@ export function createSimulatedCloudLockAdapter(initialTrips: MusafirTrip[]) {
       fullCharterBookingId?: string;
       seats: Map<string, { status: string; reservedByBookingId?: string }>;
       parcelCount: number;
+      activePhones: Map<string, { bookingId: string; referenceCode: string }>;
     }
   >();
   const processedKeys = new Set<string>();
@@ -357,6 +457,7 @@ export function createSimulatedCloudLockAdapter(initialTrips: MusafirTrip[]) {
         t.seats.map((s) => [s.seatNumber, { status: s.status, reservedByBookingId: s.reservedByBookingId }]),
       ),
       parcelCount: t.parcelCount,
+      activePhones: new Map(),
     });
   }
 
@@ -378,6 +479,18 @@ export function createSimulatedCloudLockAdapter(initialTrips: MusafirTrip[]) {
       }
 
       if (op.type === 'create_booking') {
+        const normPhone = String(op.payload.normalizedPhone ?? '').trim();
+        if (op.bookingKind !== 'parcel' && normPhone) {
+          const existingPhone = trip.activePhones.get(normPhone);
+          if (existingPhone && existingPhone.bookingId !== op.bookingId) {
+            return {
+              ok: false,
+              code: 'DUPLICATE_PHONE_BOOKING',
+              existingBookingRef: existingPhone.referenceCode,
+              message: `DUPLICATE_PHONE_BOOKING: يوجد حجز نشط على الخادم بنفس رقم الهاتف لهذه الرحلة (مرجع الحجز السابق: ${existingPhone.referenceCode}).`,
+            };
+          }
+        }
         if (op.bookingKind === 'parcel') {
           trip.parcelCount += 1;
           trip.version += 1;
@@ -402,6 +515,12 @@ export function createSimulatedCloudLockAdapter(initialTrips: MusafirTrip[]) {
             v.status = 'charter_locked';
             v.reservedByBookingId = op.bookingId;
           });
+          if (normPhone) {
+            trip.activePhones.set(normPhone, {
+              bookingId: op.bookingId,
+              referenceCode: String(op.payload.referenceCode ?? op.bookingId),
+            });
+          }
           trip.version += 1;
           processedKeys.add(op.idempotencyKey);
           return { ok: true, serverVersion: trip.version };
@@ -431,6 +550,12 @@ export function createSimulatedCloudLockAdapter(initialTrips: MusafirTrip[]) {
             seat.reservedByBookingId = op.bookingId;
           }
         }
+        if (normPhone) {
+          trip.activePhones.set(normPhone, {
+            bookingId: op.bookingId,
+            referenceCode: String(op.payload.referenceCode ?? op.bookingId),
+          });
+        }
         trip.version += 1;
         processedKeys.add(op.idempotencyKey);
         return { ok: true, serverVersion: trip.version };
@@ -450,6 +575,11 @@ export function createSimulatedCloudLockAdapter(initialTrips: MusafirTrip[]) {
             ) {
               v.status = 'available';
               v.reservedByBookingId = undefined;
+            }
+          });
+          trip.activePhones.forEach((val, key) => {
+            if (val.bookingId === op.bookingId) {
+              trip.activePhones.delete(key);
             }
           });
         }
@@ -863,6 +993,31 @@ export async function flushMusafirOutbox(
       continue;
     }
 
+    if (res.code === 'OWNER_UID_MISMATCH' || res.code === 'DUPLICATE_PHONE_BOOKING') {
+      await saveMusafirOutboxItem({
+        ...attemptItem,
+        status: res.code === 'DUPLICATE_PHONE_BOOKING' ? 'conflict' : 'failed',
+        conflictCode: res.code,
+        lastError: res.message,
+        updatedAt: new Date().toISOString(),
+      });
+      await markBookingSyncState(item.bookingId, 'conflict', res.message);
+      await recordMusafirAuditLog({
+        id: `aud_own_${item.opId}`,
+        tripId: item.tripId,
+        bookingId: item.bookingId,
+        action: 'sync_conflict',
+        actorId: 'sync_engine',
+        actorLabel: 'محرك المزامنة',
+        summary: `تعارض (${res.code}) للعملية ${item.opId}: ${res.message}`,
+        metadata: { conflictCode: res.code },
+        createdAt: new Date().toISOString(),
+      });
+      summary.conflicts += 1;
+      summary.messages.push(res.message);
+      continue;
+    }
+
     if (res.code === 'PERMISSION_DENIED') {
       await saveMusafirOutboxItem({
         ...attemptItem,
@@ -886,10 +1041,215 @@ export async function flushMusafirOutbox(
       lastError: res.message,
       updatedAt: new Date().toISOString(),
     });
+    await markBookingSyncState(item.bookingId, 'pending_sync', res.message);
     summary.deferred += 1;
     summary.messages.push(res.message);
     break;
   }
 
   return summary;
+}
+
+export interface SingleBookingSyncResult {
+  status: 'synced' | 'pending' | 'failed' | 'conflict';
+  code?:
+    | 'OWNER_UID_MISMATCH'
+    | 'PERMISSION_DENIED'
+    | 'CAPACITY_CONFLICT'
+    | 'VERSION_CONFLICT'
+    | 'DUPLICATE_PHONE_BOOKING'
+    | 'NETWORK_UNAVAILABLE'
+    | 'OUTBOX_NOT_FOUND';
+  message: string;
+  idempotencyKey?: string;
+  tripId?: string;
+  providerId?: string;
+  providerOwnerUid?: string;
+  existingBookingRef?: string;
+}
+
+/**
+ * Immediately attempts to sync a single booking's `create_booking` Outbox item
+ * without waiting behind unrelated queued items, recording exact failure diagnostics.
+ */
+export async function syncSingleBookingOutbox(
+  bookingId: string,
+  adapter: MusafirCloudAdapter = createFirestoreMusafirAdapter(),
+  options?: { isOnline?: boolean },
+): Promise<SingleBookingSyncResult> {
+  const allItems = await getMusafirOutboxItems();
+  const matching = allItems
+    .filter(
+      (item) =>
+        item.type === 'create_booking' &&
+        (item.bookingId === bookingId || item.idempotencyKey === `${bookingId}:create`),
+    )
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  const target = matching[0];
+
+  if (!target) {
+    return {
+      status: 'failed',
+      code: 'OUTBOX_NOT_FOUND',
+      message: 'لم يُعثر على عنصر المزامنة (Outbox) لهذا الحجز محلياً.',
+    };
+  }
+
+  const meta = {
+    idempotencyKey: target.idempotencyKey,
+    tripId: target.tripId,
+    providerId: String(target.payload.providerId ?? '').trim() || undefined,
+    providerOwnerUid: String(target.payload.providerOwnerUid ?? '').trim() || undefined,
+  };
+
+  if (target.status === 'synced') {
+    await markBookingSyncState(bookingId, 'synced', undefined);
+    return {
+      status: 'synced',
+      message: 'تم إرسال الحجز ومزامنته سحابياً مع المكتب.',
+      ...meta,
+    };
+  }
+
+  const online =
+    options?.isOnline ?? (typeof navigator !== 'undefined' ? navigator.onLine : true);
+  if (!online) {
+    const offlineMsg =
+      'الجهاز غير متصل بالإنترنت — بقي الحجز في طابور Outbox وسيُرسل للمكتب عند عودة الشبكة.';
+    await saveMusafirOutboxItem({
+      ...target,
+      status: 'pending',
+      lastError: offlineMsg,
+      updatedAt: new Date().toISOString(),
+    });
+    await markBookingSyncState(bookingId, 'pending_sync', offlineMsg);
+    return {
+      status: 'pending',
+      code: 'NETWORK_UNAVAILABLE',
+      message: offlineMsg,
+      ...meta,
+    };
+  }
+
+  const attemptItem: MusafirOutboxItem = {
+    ...target,
+    status: 'syncing',
+    attempts: target.attempts + 1,
+    updatedAt: new Date().toISOString(),
+  };
+  await saveMusafirOutboxItem(attemptItem);
+
+  let res: CloudCommitResult;
+  try {
+    res = await adapter.commitOperation(attemptItem);
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err);
+    res = {
+      ok: false,
+      code: 'NETWORK_UNAVAILABLE',
+      message: `NETWORK_UNAVAILABLE: خطأ غير متوقع أثناء الرفع السحابي (${raw}).`,
+    };
+  }
+
+  if (res.ok) {
+    await saveMusafirOutboxItem({
+      ...attemptItem,
+      status: 'synced',
+      conflictCode: undefined,
+      conflictingSeats: undefined,
+      lastError: undefined,
+      updatedAt: new Date().toISOString(),
+    });
+    await markBookingSyncState(bookingId, 'synced', undefined);
+    return {
+      status: 'synced',
+      message: res.alreadyProcessed
+        ? 'الحجز مسجّل ومزامَن سحابياً لدى المكتب مسبقاً (منع التكرار عبر idempotencyKey).'
+        : 'تم إرسال الحجز ومزامنته سحابياً مع المكتب بنجاح.',
+      ...meta,
+    };
+  }
+
+  if (
+    res.code === 'CAPACITY_CONFLICT' ||
+    res.code === 'VERSION_CONFLICT' ||
+    res.code === 'DUPLICATE_PHONE_BOOKING'
+  ) {
+    await saveMusafirOutboxItem({
+      ...attemptItem,
+      status: 'conflict',
+      conflictCode: res.code,
+      conflictingSeats: res.conflictingSeats,
+      lastError: res.message,
+      updatedAt: new Date().toISOString(),
+    });
+    await markBookingSyncState(bookingId, 'conflict', res.message);
+    await recordMusafirAuditLog({
+      id: `aud_conf_${attemptItem.opId}`,
+      tripId: attemptItem.tripId,
+      bookingId: attemptItem.bookingId,
+      action: 'sync_conflict',
+      actorId: 'sync_engine',
+      actorLabel: 'محرك المزامنة الفوري',
+      summary: `تعارض (${res.code}) أثناء إرسال الحجز ${attemptItem.bookingId}: ${res.message}`,
+      metadata: {
+        seatNumbers: res.conflictingSeats ?? attemptItem.seatNumbers,
+        conflictCode: res.code,
+      },
+      createdAt: new Date().toISOString(),
+    });
+    return {
+      status: 'conflict',
+      code: res.code,
+      message: res.message,
+      existingBookingRef: res.existingBookingRef,
+      ...meta,
+    };
+  }
+
+  if (res.code === 'OWNER_UID_MISMATCH' || res.code === 'PERMISSION_DENIED') {
+    await saveMusafirOutboxItem({
+      ...attemptItem,
+      status: 'failed',
+      conflictCode: res.code,
+      lastError: res.message,
+      updatedAt: new Date().toISOString(),
+    });
+    await markBookingSyncState(
+      bookingId,
+      res.code === 'OWNER_UID_MISMATCH' ? 'conflict' : 'pending_sync',
+      res.message,
+    );
+    await recordMusafirAuditLog({
+      id: `aud_fail_${attemptItem.opId}_${Date.now()}`,
+      tripId: attemptItem.tripId,
+      bookingId: attemptItem.bookingId,
+      action: 'sync_conflict',
+      actorId: 'sync_engine',
+      actorLabel: 'محرك المزامنة الفوري',
+      summary: `تعذّر إرسال الحجز (${res.code}) — ${res.message}`,
+      metadata: { conflictCode: res.code },
+      createdAt: new Date().toISOString(),
+    });
+    return {
+      status: 'failed',
+      code: res.code,
+      message: res.message,
+      ...meta,
+    };
+  }
+
+  await saveMusafirOutboxItem({
+    ...attemptItem,
+    status: 'pending',
+    lastError: res.message,
+    updatedAt: new Date().toISOString(),
+  });
+  await markBookingSyncState(bookingId, 'pending_sync', res.message);
+  return {
+    status: 'pending',
+    code: 'NETWORK_UNAVAILABLE',
+    message: res.message,
+    ...meta,
+  };
 }

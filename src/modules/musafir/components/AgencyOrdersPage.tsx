@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
   ArrowLeftRight,
   BookOpen,
@@ -14,15 +14,17 @@ import {
 } from 'lucide-react';
 import { getCityNameAr } from '../data/mockMusafirData';
 import {
-  doesBookingBelongToProvider,
+  classifyBookingProviderMatch,
   doesTripBelongToProvider,
 } from '../storage/musafirAuth';
 import {
   acceptMusafirBooking,
   bookMusafirAtomic,
+  deleteOrArchiveMusafirBooking,
   markMusafirBookingNoShow,
   rejectMusafirBooking,
   transferMusafirBookingToTrip,
+  updateMusafirBookingSeats,
   type MusafirActor,
 } from '../storage/musafirDb';
 import {
@@ -44,7 +46,13 @@ import { resolveMusafirPermissions } from '../utils/musafirPermissions';
 import { MusafirCreateTripModal } from './MusafirCreateTripModal';
 import { MusafirDocumentStatusAndPreview } from './MusafirDocumentStatusAndPreview';
 import { MusafirLedgerView } from './MusafirLedgerView';
+import {
+  MusafirOrdersDiagnosticsNotice,
+  type MusafirBookingsSyncDiag,
+} from './MusafirOrdersDiagnosticsNotice';
+import { MusafirProviderBanksPanel } from './MusafirProviderBanksPanel';
 import { MusafirProviderInquiriesView } from './MusafirProviderInquiriesView';
+import { MusafirProviderOrderTransferBox } from './MusafirProviderOrderTransferBox';
 import { MusafirProviderTripCard } from './MusafirProviderTripCard';
 
 interface AgencyOrdersPageProps {
@@ -56,6 +64,10 @@ interface AgencyOrdersPageProps {
   inquiryMessages?: MusafirInquiryMessage[];
   actor: MusafirActor;
   canEditCommission?: boolean;
+  bookingsSyncDiag?: MusafirBookingsSyncDiag | null;
+  initialSectionTab?: 'orders' | 'inquiries' | 'ledger';
+  initialInquiryThreadId?: string;
+  initialInquiryNonce?: number;
   onRefresh: () => Promise<void> | void;
   onOpenManifest: (trip: MusafirTrip) => void;
   onNotify: (msg: string, tone?: 'info' | 'error' | 'warning') => void;
@@ -70,6 +82,10 @@ export function AgencyOrdersPage({
   inquiryMessages = [],
   actor,
   canEditCommission = false,
+  bookingsSyncDiag = null,
+  initialSectionTab,
+  initialInquiryThreadId,
+  initialInquiryNonce,
   onRefresh,
   onOpenManifest,
   onNotify,
@@ -97,7 +113,15 @@ export function AgencyOrdersPage({
     [actor, canEditCommission, provider],
   );
 
-  const [sectionTab, setSectionTab] = useState<'orders' | 'inquiries' | 'ledger'>('orders');
+  const [sectionTab, setSectionTab] = useState<'orders' | 'inquiries' | 'ledger'>(
+    initialSectionTab ?? 'orders',
+  );
+
+  useEffect(() => {
+    if (initialSectionTab) {
+      setSectionTab(initialSectionTab);
+    }
+  }, [initialSectionTab, initialInquiryNonce]);
   const [selectedTripId, setSelectedTripId] = useState<string>('all');
   const [createTripOpen, setCreateTripOpen] = useState(false);
   const [editingTrip, setEditingTrip] = useState<MusafirTrip | null>(null);
@@ -113,6 +137,10 @@ export function AgencyOrdersPage({
   // Transfer inline state
   const [transferringId, setTransferringId] = useState<string | null>(null);
   const [transferTargetTripId, setTransferTargetTripId] = useState('');
+
+  // Edit seats inline state (single booking per phone enforcement)
+  const [editingSeatsId, setEditingSeatsId] = useState<string | null>(null);
+  const [editingSeatSelection, setEditingSeatSelection] = useState<string[]>([]);
 
   // Quick walk-in booking modal state
   const [walkInOpen, setWalkInOpen] = useState(false);
@@ -130,15 +158,40 @@ export function AgencyOrdersPage({
   const [walkInDueDate, setWalkInDueDate] = useState('');
   const [walkInError, setWalkInError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [deletingBooking, setDeletingBooking] = useState<MusafirBooking | null>(null);
 
-  const isolatedBookings = useMemo(() => {
-    return bookings.filter((b) => {
-      const belongs = doesBookingBelongToProvider(b, provider, providerTripIds);
-      if (!belongs) return false;
-      if (selectedTripId !== 'all' && b.tripId !== selectedTripId) return false;
-      return true;
-    });
-  }, [bookings, provider, providerTripIds, selectedTripId]);
+  const [showExcludedTemporarily, setShowExcludedTemporarily] = useState(false);
+
+  const bookingClassification = useMemo(() => {
+    const matchedAll: MusafirBooking[] = [];
+    const ownerMismatched: MusafirBooking[] = [];
+    for (const b of bookings) {
+      const reason = classifyBookingProviderMatch(b, provider, providerTripIds);
+      if (reason === 'match') matchedAll.push(b);
+      else if (reason === 'owner_uid_mismatch') ownerMismatched.push(b);
+    }
+    const filteredByTrip =
+      selectedTripId !== 'all'
+        ? matchedAll.filter((b) => b.tripId === selectedTripId)
+        : matchedAll;
+    const excludedByTripFilter = matchedAll.length - filteredByTrip.length;
+    const visibleList = showExcludedTemporarily
+      ? [...matchedAll, ...ownerMismatched].sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      : filteredByTrip;
+    return {
+      matchedAll,
+      ownerMismatched,
+      filteredByTrip,
+      visibleList,
+      excludedByTripFilter,
+    };
+  }, [bookings, provider, providerTripIds, selectedTripId, showExcludedTemporarily]);
+
+  const isolatedBookings = bookingClassification.visibleList;
+  const ownerMismatchIdSet = useMemo(
+    () => new Set(bookingClassification.ownerMismatched.map((b) => b.id)),
+    [bookingClassification.ownerMismatched],
+  );
 
   const activeWalkInTrip = useMemo(
     () => providerTrips.find((t) => t.id === (walkInTripId || providerTrips[0]?.id)) ?? null,
@@ -163,12 +216,37 @@ export function AgencyOrdersPage({
     return { seatsTotal, seatsAvail, parcels, activeOrders };
   }, [providerTrips, isolatedBookings]);
 
+  const [actionFeedbackById, setActionFeedbackById] = useState<
+    Record<string, { tone: 'success' | 'warning' | 'error'; text: string }>
+  >({});
+
   const handleAccept = async (bookingId: string) => {
     setBusyId(bookingId);
+    setActionFeedbackById((prev) => {
+      const next = { ...prev };
+      delete next[bookingId];
+      return next;
+    });
     try {
       const res = await acceptMusafirBooking(bookingId, actor);
-      onNotify(res.message);
+      const tone: 'success' | 'warning' | 'error' = !res.ok
+        ? 'error'
+        : res.alreadyConfirmed || res.cloudSynced === false || Boolean(res.missingDocWarning)
+          ? 'warning'
+          : 'success';
+      setActionFeedbackById((prev) => ({
+        ...prev,
+        [bookingId]: { tone, text: res.message },
+      }));
+      onNotify(res.message, tone === 'success' ? 'info' : tone);
       await onRefresh();
+    } catch (err) {
+      const errMsg = `UNKNOWN_ERROR: تعذّر تنفيذ قبول الطلب (${err instanceof Error ? err.message : String(err)}).`;
+      setActionFeedbackById((prev) => ({
+        ...prev,
+        [bookingId]: { tone: 'error', text: errMsg },
+      }));
+      onNotify(errMsg, 'error');
     } finally {
       setBusyId(null);
     }
@@ -217,6 +295,29 @@ export function AgencyOrdersPage({
       if (res.ok) {
         setNoShowId(null);
         setNoShowRefund('0');
+        await onRefresh();
+      }
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleSaveBookingSeats = async (bookingId: string) => {
+    if (editingSeatSelection.length === 0) {
+      onNotify('يرجى اختيار مقعد واحد على الأقل.', 'error');
+      return;
+    }
+    setBusyId(bookingId);
+    try {
+      const res = await updateMusafirBookingSeats(bookingId, editingSeatSelection, {
+        uid: actor.uid,
+        label: actor.label,
+        isAdmin: Boolean(actor.isAdmin || canEditCommission),
+      });
+      onNotify(res.message, res.ok ? 'info' : 'error');
+      if (res.ok) {
+        setEditingSeatsId(null);
+        setEditingSeatSelection([]);
         await onRefresh();
       }
     } finally {
@@ -436,6 +537,8 @@ export function AgencyOrdersPage({
           threads={inquiryThreads}
           messages={inquiryMessages}
           actor={actor}
+          initialThreadId={initialInquiryThreadId}
+          initialThreadNonce={initialInquiryNonce}
           onRefresh={onRefresh}
           onNotify={onNotify}
         />
@@ -495,6 +598,26 @@ export function AgencyOrdersPage({
           الطلبات الواردة للمكتب ({isolatedBookings.length})
         </h3>
 
+        <MusafirProviderBanksPanel
+          provider={provider}
+          actor={actor}
+          onSaved={onRefresh}
+          onNotify={onNotify}
+        />
+
+        <MusafirOrdersDiagnosticsNotice
+          visibleCount={bookingClassification.filteredByTrip.length}
+          occupiedSeatsOnTrips={Math.max(0, stats.seatsTotal - stats.seatsAvail)}
+          totalSeatsOnTrips={stats.seatsTotal}
+          excludedByTripFilter={bookingClassification.excludedByTripFilter}
+          excludedByOwnerMismatch={bookingClassification.ownerMismatched.length}
+          bookingsSyncDiag={bookingsSyncDiag}
+          showingExcludedTemporarily={showExcludedTemporarily}
+          onToggleShowExcluded={() => setShowExcludedTemporarily((v) => !v)}
+          onClearTripFilter={() => setSelectedTripId('all')}
+          onRefresh={onRefresh}
+        />
+
         {isolatedBookings.length === 0 ? (
           <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-8 text-center text-xs text-slate-500 dark:text-slate-400">
             لا توجد طلبات ركاب أو طرود لهذا المكتب ضمن التصفية الحالية.
@@ -502,13 +625,27 @@ export function AgencyOrdersPage({
         ) : (
           isolatedBookings.map((bk) => {
             const otherTrips = providerTrips.filter((t) => t.id !== bk.tripId);
+            const isOwnerMismatchDiag = ownerMismatchIdSet.has(bk.id);
             const isActionable =
-              bk.status !== 'cancelled' && bk.status !== 'rejected' && bk.status !== 'no_show';
+              !isOwnerMismatchDiag &&
+              bk.status !== 'cancelled' &&
+              bk.status !== 'rejected' &&
+              bk.status !== 'cancelled_payment_timeout' &&
+              bk.status !== 'no_show';
             return (
               <div
                 key={bk.id}
-                className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3"
+                className={`rounded-2xl border bg-white dark:bg-slate-900 p-4 space-y-3 ${
+                  isOwnerMismatchDiag
+                    ? 'border-amber-400 dark:border-amber-700'
+                    : 'border-slate-200 dark:border-slate-800'
+                }`}
               >
+                {isOwnerMismatchDiag && (
+                  <p className="text-[11px] font-bold text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 rounded-lg px-2.5 py-1.5">
+                    تشخيص مؤقت: هذا السجل مستبعد من الوارد لاختلاف providerOwnerUid ({bk.providerOwnerUid || 'فارغ'} ≠ {provider.ownerUid || 'فارغ'}) — tripId: {bk.tripId}
+                  </p>
+                )}
                 <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
                   <div className="space-y-1 min-w-0">
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-sm">
@@ -519,7 +656,7 @@ export function AgencyOrdersPage({
                       <span className="font-bold text-slate-900 dark:text-white">{bk.routeSummary}</span>
                       <span aria-hidden="true" className="text-slate-400">·</span>
                       <span className="text-xs font-bold text-slate-700 dark:text-slate-300">
-                        {BOOKING_STATUS_LABELS[bk.status]}
+                        {BOOKING_STATUS_LABELS[bk.status] ?? 'قيد الانتظار'}
                       </span>
                       <span aria-hidden="true" className="text-slate-400">·</span>
                       <span className="text-xs text-slate-500 dark:text-slate-400">
@@ -562,22 +699,51 @@ export function AgencyOrdersPage({
                       onNotify={onNotify}
                       onAuditUpdated={onRefresh}
                     />
+
+                    <MusafirProviderOrderTransferBox
+                      booking={bk}
+                      actor={actor}
+                      onUpdated={onRefresh}
+                      onNotify={onNotify}
+                      onExpired={onRefresh}
+                    />
                   </div>
 
                   {isActionable && (
-                    <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      <button
-                        type="button"
-                        disabled={busyId === bk.id || !pagePermissions.canAcceptOrders}
-                        title={!pagePermissions.canAcceptOrders ? pagePermissions.restrictionReason : undefined}
-                        onClick={() => {
-                          void handleAccept(bk.id);
-                        }}
-                        className="min-h-[40px] px-3.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold flex items-center gap-1 disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
-                      >
-                        <Check className="w-3.5 h-3.5" />
-                        <span>قبول الطلب</span>
-                      </button>
+                    <div className="flex flex-col items-end gap-1.5 shrink-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {bk.status === 'confirmed' ? (
+                          <button
+                            type="button"
+                            disabled
+                            title="هذا الطلب مؤكد بالفعل"
+                            className="min-h-[40px] px-3.5 rounded-xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 text-xs font-bold flex items-center gap-1 cursor-not-allowed"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                            <span>مؤكد</span>
+                          </button>
+                        ) : bk.status === 'awaiting_payment' ? (
+                          <span className="min-h-[40px] px-3 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 text-xs font-bold flex items-center">
+                            بانتظار التحويل
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={busyId === bk.id || !pagePermissions.canAcceptOrders}
+                            title={
+                              !pagePermissions.canAcceptOrders
+                                ? pagePermissions.restrictionReason
+                                : undefined
+                            }
+                            onClick={() => {
+                              void handleAccept(bk.id);
+                            }}
+                            className="min-h-[40px] px-3.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold flex items-center gap-1 disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                            <span>{busyId === bk.id ? 'جارٍ القبول...' : 'قبول الطلب'}</span>
+                          </button>
+                        )}
 
                       <button
                         type="button"
@@ -607,11 +773,33 @@ export function AgencyOrdersPage({
                         </button>
                       )}
 
+                      {bk.kind === 'seat' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRejectingId(null);
+                            setTransferringId(null);
+                            setNoShowId(null);
+                            if (editingSeatsId === bk.id) {
+                              setEditingSeatsId(null);
+                              setEditingSeatSelection([]);
+                            } else {
+                              setEditingSeatsId(bk.id);
+                              setEditingSeatSelection([...bk.seatNumbers]);
+                            }
+                          }}
+                          className="min-h-[40px] px-3 rounded-xl border border-teal-200 dark:border-teal-800 text-teal-800 dark:text-teal-300 text-xs font-bold cursor-pointer"
+                        >
+                          تعديل المقاعد
+                        </button>
+                      )}
+
                       <button
                         type="button"
                         onClick={() => {
                           setRejectingId(null);
                           setTransferringId(null);
+                          setEditingSeatsId(null);
                           setNoShowId(noShowId === bk.id ? null : bk.id);
                           setNoShowRefund('0');
                         }}
@@ -620,9 +808,113 @@ export function AgencyOrdersPage({
                         <UserX className="w-3.5 h-3.5" />
                         <span>عدم حضور</span>
                       </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRejectingId(null);
+                          setTransferringId(null);
+                          setEditingSeatsId(null);
+                          setNoShowId(null);
+                          setDeletingBooking(bk);
+                        }}
+                        className="min-h-[40px] px-3 rounded-xl border border-rose-300 dark:border-rose-800 text-rose-800 dark:text-rose-300 text-xs font-bold cursor-pointer hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                      >
+                        حذف / أرشفة
+                      </button>
+                      </div>
+                      {!pagePermissions.canAcceptOrders &&
+                        bk.status !== 'confirmed' &&
+                        pagePermissions.restrictionReason && (
+                          <p className="text-[11px] font-bold text-amber-800 dark:text-amber-300 text-right max-w-xs">
+                            {pagePermissions.restrictionReason}
+                          </p>
+                        )}
                     </div>
                   )}
                 </div>
+
+                {actionFeedbackById[bk.id] && (
+                  <p
+                    role={actionFeedbackById[bk.id].tone === 'error' ? 'alert' : 'status'}
+                    className={`rounded-xl border px-3 py-2 text-xs font-bold ${
+                      actionFeedbackById[bk.id].tone === 'error'
+                        ? 'border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-200'
+                        : actionFeedbackById[bk.id].tone === 'warning'
+                          ? 'border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200'
+                          : 'border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-900 dark:text-emerald-200'
+                    }`}
+                  >
+                    {actionFeedbackById[bk.id].text}
+                  </p>
+                )}
+
+                {/* Inline Edit Seats Panel */}
+                {editingSeatsId === bk.id && (() => {
+                  const bookingTrip = providerTrips.find((t) => t.id === bk.tripId);
+                  if (!bookingTrip) return null;
+                  return (
+                    <div className="space-y-2.5 pt-2.5 border-t border-slate-100 dark:border-slate-800">
+                      <p className="text-xs font-bold text-slate-700 dark:text-slate-300">
+                        تعديل مقاعد الحجز القائم ({bk.referenceCode}) — نفس رقم الهاتف ({bk.passenger?.phone}):
+                      </p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {bookingTrip.seats.map((seat) => {
+                          const ownedByThis =
+                            bk.seatNumbers.includes(seat.seatNumber) ||
+                            seat.reservedByBookingId === bk.id;
+                          const selectable = seat.status === 'available' || ownedByThis;
+                          const selected = editingSeatSelection.includes(seat.seatNumber);
+                          return (
+                            <button
+                              key={seat.seatNumber}
+                              type="button"
+                              disabled={!selectable}
+                              onClick={() => {
+                                setEditingSeatSelection((prev) =>
+                                  prev.includes(seat.seatNumber)
+                                    ? prev.filter((s) => s !== seat.seatNumber)
+                                    : [...prev, seat.seatNumber],
+                                );
+                              }}
+                              className={`min-w-[40px] min-h-[36px] px-2.5 rounded-lg text-xs font-mono-tabular font-bold border transition-colors ${
+                                !selectable
+                                  ? 'bg-slate-100 dark:bg-slate-800 text-slate-400 border-slate-200 dark:border-slate-700 cursor-not-allowed'
+                                  : selected
+                                    ? 'bg-teal-700 text-white border-teal-700 cursor-pointer'
+                                    : 'bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 border-slate-300 dark:border-slate-600 cursor-pointer'
+                              }`}
+                            >
+                              {seat.seatNumber}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={busyId === bk.id || editingSeatSelection.length === 0}
+                          onClick={() => {
+                            void handleSaveBookingSeats(bk.id);
+                          }}
+                          className="min-h-[38px] px-4 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
+                        >
+                          حفظ المقاعد ({editingSeatSelection.length})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingSeatsId(null);
+                            setEditingSeatSelection([]);
+                          }}
+                          className="min-h-[38px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 text-xs font-bold cursor-pointer"
+                        >
+                          إلغاء
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {/* Inline No-Show Panel */}
                 {noShowId === bk.id && (
@@ -1016,6 +1308,65 @@ export function AgencyOrdersPage({
             await onRefresh();
           }}
         />
+      )}
+
+      {deletingBooking && (
+        <div
+          dir="rtl"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-[2px]"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full sm:max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <h3 className="font-display text-base font-extrabold text-slate-900 dark:text-white">
+                حذف أو أرشفة الطلب ({deletingBooking.referenceCode})
+              </h3>
+              <button
+                type="button"
+                onClick={() => setDeletingBooking(null)}
+                className="min-h-[36px] min-w-[36px] rounded-xl border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+              اختر إجراء الحذف أو الأرشفة لهذا الطلب. سيتم تحرير المقاعد المحجوزة ({deletingBooking.seatNumbers.join(', ') || 'طرد'}) وتحديث الكشف فوريّاً.
+            </p>
+            <div className="flex flex-col gap-2 pt-2">
+              <button
+                type="button"
+                onClick={async () => {
+                  const res = await deleteOrArchiveMusafirBooking(deletingBooking.id, 'archive', actor);
+                  onNotify(res.message, res.ok ? 'info' : 'error');
+                  if (res.ok) {
+                    setDeletingBooking(null);
+                    await onRefresh();
+                  }
+                }}
+                className="w-full min-h-[42px] rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <span>أرشفة وإلغاء الطلب (موصى به للاحتفاظ بالسجل)</span>
+              </button>
+              <button
+                type="button"
+                disabled={deletingBooking.financials?.settlementStatus === 'settled'}
+                title={deletingBooking.financials?.settlementStatus === 'settled' ? 'لا يمكن حذف حجز مقفل بتسوية مالية معتمدة' : undefined}
+                onClick={async () => {
+                  const res = await deleteOrArchiveMusafirBooking(deletingBooking.id, 'delete', actor);
+                  onNotify(res.message, res.ok ? 'info' : 'error');
+                  if (res.ok) {
+                    setDeletingBooking(null);
+                    await onRefresh();
+                  }
+                }}
+                className="w-full min-h-[42px] rounded-xl bg-rose-700 hover:bg-rose-800 disabled:opacity-50 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
+              >
+                <span>حذف نهائي للسجل (إن لم يكن مقفلاً بتسوية)</span>
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

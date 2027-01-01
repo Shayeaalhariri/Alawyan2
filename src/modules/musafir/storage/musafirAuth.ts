@@ -1,17 +1,30 @@
 import type { User } from 'firebase/auth';
 import type {
+  BookingKind,
   BookingModel,
+  BookingPaymentStatus,
+  BookingStatus,
   CurrencyCode,
+  CustomerType,
+  MusafirBankAccount,
+  MusafirBooking,
   MusafirCityId,
+  MusafirFinancials,
   MusafirInquiryMessage,
   MusafirLedgerEntry,
+  MusafirPassengerInfo,
   MusafirProvider,
   MusafirSeat,
+  MusafirShipmentDetails,
+  MusafirTravelDocumentMeta,
   MusafirTrip,
   ProviderAuthLinkMode,
   ProviderLinkStatus,
+  RequiredDocumentType,
+  TravelDocumentType,
   VehicleCategory,
 } from '../types/musafir';
+import { getCityNameAr } from '../data/mockMusafirData';
 import { resolveCommissionSpec } from '../utils/musafirFinance';
 
 export const MUSAFIR_AUTH_APP_NAME = 'musafir-provider-auth';
@@ -27,7 +40,7 @@ export function normalizeMusafirPhone(rawPhone: string): string {
   const cleaned = rawPhone
     .replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '')
     .trim()
-    .replace(/[\s\-()]/g, '')
+    .replace(/[\s\-()./٫٬]/g, '')
     .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
     .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)));
   if (!cleaned) return '';
@@ -275,6 +288,44 @@ export function doesTripBelongToProvider(
  * Matches a booking to a provider across providerOwnerUid, providerId, or owned trip IDs,
  * without excluding records due to pending_link or isActive state.
  */
+export type BookingProviderMatchReason = 'match' | 'owner_uid_mismatch' | 'unrelated';
+
+/**
+ * Classifies whether a booking belongs to a provider and explains mismatch
+ * for diagnostic display without weakening cross-office isolation.
+ */
+export function classifyBookingProviderMatch(
+  booking: {
+    tripId?: string;
+    providerId?: string;
+    providerOwnerUid?: string;
+  },
+  provider: Pick<MusafirProvider, 'id' | 'ownerUid'>,
+  providerTripIds?: Set<string>,
+): BookingProviderMatchReason {
+  const provId = provider.id.trim();
+  const provOwnerUid = provider.ownerUid.trim();
+  const bookingOwnerUid = (booking.providerOwnerUid ?? '').trim();
+  const bookingProviderId = (booking.providerId ?? '').trim();
+
+  const matchesByTrip = Boolean(providerTripIds && booking.tripId && providerTripIds.has(booking.tripId));
+  const matchesByProviderId = Boolean(provId && bookingProviderId && bookingProviderId === provId);
+  const matchesByOwner = Boolean(provOwnerUid && bookingOwnerUid && bookingOwnerUid === provOwnerUid);
+
+  if (
+    isLinkedProviderOwnerUid(provOwnerUid) &&
+    isLinkedProviderOwnerUid(bookingOwnerUid) &&
+    provOwnerUid !== bookingOwnerUid
+  ) {
+    return matchesByTrip || matchesByProviderId ? 'owner_uid_mismatch' : 'unrelated';
+  }
+
+  if (matchesByOwner || matchesByProviderId || matchesByTrip) {
+    return 'match';
+  }
+  return 'unrelated';
+}
+
 export function doesBookingBelongToProvider(
   booking: {
     tripId?: string;
@@ -284,29 +335,7 @@ export function doesBookingBelongToProvider(
   provider: Pick<MusafirProvider, 'id' | 'ownerUid'>,
   providerTripIds?: Set<string>,
 ): boolean {
-  const provId = provider.id.trim();
-  const provOwnerUid = provider.ownerUid.trim();
-  const bookingOwnerUid = (booking.providerOwnerUid ?? '').trim();
-  const bookingProviderId = (booking.providerId ?? '').trim();
-
-  if (
-    isLinkedProviderOwnerUid(provOwnerUid) &&
-    isLinkedProviderOwnerUid(bookingOwnerUid) &&
-    provOwnerUid !== bookingOwnerUid
-  ) {
-    return false;
-  }
-
-  if (provOwnerUid && bookingOwnerUid && bookingOwnerUid === provOwnerUid) {
-    return true;
-  }
-  if (provId && bookingProviderId && bookingProviderId === provId) {
-    return true;
-  }
-  if (providerTripIds && booking.tripId && providerTripIds.has(booking.tripId)) {
-    return true;
-  }
-  return false;
+  return classifyBookingProviderMatch(booking, provider, providerTripIds) === 'match';
 }
 
 function inferProviderTypeFromVehicleCategory(
@@ -1262,6 +1291,384 @@ export async function fetchPublishedCloudMusafirTrips(
       offline: !isPerm,
     };
   }
+}
+
+export interface CloudBookingsFetchResult {
+  ok: boolean;
+  bookings: MusafirBooking[];
+  permissionDenied: boolean;
+  offline: boolean;
+  errorMessage?: string;
+  source?: 'isolated_provider_auth' | 'primary_auth' | 'combined' | 'none';
+}
+
+function toIsoTimestampString(value: unknown): string {
+  if (typeof value === 'string' && value.trim()) return value;
+  if (value && typeof value === 'object') {
+    const asTs = value as { toDate?: () => Date; seconds?: number };
+    if (typeof asTs.toDate === 'function') {
+      try {
+        return asTs.toDate().toISOString();
+      } catch {
+        // fallback below
+      }
+    }
+    if (typeof asTs.seconds === 'number' && Number.isFinite(asTs.seconds)) {
+      return new Date(asTs.seconds * 1000).toISOString();
+    }
+  }
+  return new Date().toISOString();
+}
+
+function normalizeCloudBookingStatus(raw: unknown): BookingStatus {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  if (s === 'confirmed') return 'confirmed';
+  if (s === 'awaiting_payment') return 'awaiting_payment';
+  if (s === 'held') return 'held';
+  if (s === 'departed') return 'departed';
+  if (s === 'transferred') return 'transferred';
+  if (s === 'no_show') return 'no_show';
+  if (s === 'rejected') return 'rejected';
+  if (s === 'cancelled') return 'cancelled';
+  if (s === 'cancelled_payment_timeout') return 'cancelled_payment_timeout';
+  // Incoming cloud 'pending' / 'requested' map to actionable pending_negotiation
+  // so providers immediately see Accept / Reject controls without dropping the record.
+  return 'pending_negotiation';
+}
+
+function mapCloudBookingDocToMusafirBooking(
+  docId: string,
+  data: Record<string, unknown>,
+  tripById: Map<string, MusafirTrip>,
+  providerById: Map<string, MusafirProvider>,
+  providerByOwner: Map<string, MusafirProvider>,
+): MusafirBooking {
+  const tripId = String(data.tripId ?? '').trim();
+  const providerOwnerUid = String(data.providerOwnerUid ?? '').trim();
+  const rawProviderId = String(data.providerId ?? '').trim();
+  const linkedTrip = tripById.get(tripId);
+  const linkedProvider =
+    (rawProviderId ? providerById.get(rawProviderId) : undefined) ??
+    (providerOwnerUid ? providerByOwner.get(providerOwnerUid) : undefined) ??
+    linkedTrip?.provider;
+
+  const providerId = rawProviderId || linkedTrip?.providerId || linkedProvider?.id || '';
+  const providerName =
+    String(data.providerName ?? '').trim() ||
+    linkedProvider?.name ||
+    linkedTrip?.provider?.name ||
+    'مكتب السفريات';
+
+  const rawFin = (data.financials && typeof data.financials === 'object'
+    ? (data.financials as Record<string, unknown>)
+    : {}) as Record<string, unknown>;
+  const finCurrencyRaw = String(rawFin.currency ?? linkedTrip?.currency ?? 'YER');
+  const finCurrency: CurrencyCode =
+    finCurrencyRaw === 'SAR' || finCurrencyRaw === 'USD' ? finCurrencyRaw : 'YER';
+  const collectedByRaw = String(rawFin.collectedBy ?? 'office');
+  const collectedBy: MusafirFinancials['collectedBy'] =
+    collectedByRaw === 'platform' || collectedByRaw === 'driver' ? collectedByRaw : 'office';
+  const settlementRaw = String(rawFin.settlementStatus ?? 'unsettled');
+  const settlementStatus: MusafirFinancials['settlementStatus'] =
+    settlementRaw === 'settled' || settlementRaw === 'disputed' ? settlementRaw : 'unsettled';
+  const financials: MusafirFinancials = {
+    subtotalAmount: Number(rawFin.subtotalAmount ?? 0) || 0,
+    currency: finCurrency,
+    collectedBy,
+    commissionRate: Number(rawFin.commissionRate ?? linkedProvider?.commissionRate ?? 0) || 0,
+    commissionMode:
+      rawFin.commissionMode === 'fixed_per_seat' || rawFin.commissionMode === 'percentage'
+        ? rawFin.commissionMode
+        : undefined,
+    commissionValue:
+      typeof rawFin.commissionValue === 'number' && Number.isFinite(rawFin.commissionValue)
+        ? rawFin.commissionValue
+        : undefined,
+    commissionAmount: Number(rawFin.commissionAmount ?? 0) || 0,
+    netProviderAmount: Number(rawFin.netProviderAmount ?? rawFin.subtotalAmount ?? 0) || 0,
+    settlementStatus,
+  };
+
+  const rawKind = String(data.kind ?? 'seat');
+  const kind: BookingKind =
+    rawKind === 'full_vehicle' || rawKind === 'parcel' ? rawKind : 'seat';
+  const rawCustType = String(data.customerType ?? 'app_user');
+  const customerType: CustomerType =
+    rawCustType === 'guest_visitor' ||
+    rawCustType === 'walk_in' ||
+    rawCustType === 'corporate_client'
+      ? rawCustType
+      : 'app_user';
+  const channel: 'app' | 'office_walk_in' =
+    data.channel === 'office_walk_in' ? 'office_walk_in' : 'app';
+
+  const seatNumbers = Array.isArray(data.seatNumbers)
+    ? data.seatNumbers.map((s) => String(s)).filter(Boolean)
+    : [];
+
+  const routeSummary =
+    String(data.routeSummary ?? '').trim() ||
+    (linkedTrip
+      ? `${getCityNameAr(linkedTrip.originCityId)} ← ${getCityNameAr(linkedTrip.destinationCityId)}`
+      : tripId || 'رحلة مسافر');
+
+  const passenger =
+    data.passenger && typeof data.passenger === 'object'
+      ? (data.passenger as MusafirPassengerInfo)
+      : undefined;
+  const shipment =
+    data.shipment && typeof data.shipment === 'object'
+      ? (data.shipment as MusafirShipmentDetails)
+      : undefined;
+  const documents =
+    data.documents && typeof data.documents === 'object'
+      ? (data.documents as Partial<Record<TravelDocumentType, MusafirTravelDocumentMeta>>)
+      : undefined;
+
+  const rawReqDoc = String(data.requiredDocumentType ?? '');
+  const requiredDocumentType: RequiredDocumentType | undefined =
+    rawReqDoc === 'none' || rawReqDoc === 'id_card' || rawReqDoc === 'passport' || rawReqDoc === 'both'
+      ? rawReqDoc
+      : linkedTrip?.requiredDocumentType;
+
+  return {
+    id: docId,
+    referenceCode: String(data.referenceCode ?? docId).trim(),
+    tripId,
+    providerId,
+    providerOwnerUid: providerOwnerUid || linkedTrip?.providerOwnerUid || undefined,
+    providerName,
+    kind,
+    customerType,
+    channel,
+    bookedByUserId: String(data.bookedByUserId ?? '').trim(),
+    bookedByLabel: String(data.bookedByLabel ?? passenger?.fullName ?? 'مسافر').trim(),
+    seatNumbers,
+    passenger,
+    shipment,
+    financials,
+    status: normalizeCloudBookingStatus(data.status),
+    routeSummary,
+    departureDate: String(data.departureDate ?? linkedTrip?.departureDate ?? ''),
+    departureTime: String(data.departureTime ?? linkedTrip?.departureTime ?? ''),
+    vehicleLabel: String(data.vehicleLabel ?? linkedTrip?.vehicleModelLabel ?? ''),
+    createdAt: toIsoTimestampString(data.createdAt),
+    syncState: 'synced',
+    documents,
+    inquiryThreadId:
+      typeof data.inquiryThreadId === 'string' && data.inquiryThreadId.trim()
+        ? data.inquiryThreadId.trim()
+        : undefined,
+    requiredDocumentType,
+    rejectionReason:
+      typeof data.rejectionReason === 'string' && data.rejectionReason.trim()
+        ? data.rejectionReason.trim()
+        : undefined,
+    cancelledReason:
+      typeof data.cancelledReason === 'string' && data.cancelledReason.trim()
+        ? data.cancelledReason.trim()
+        : undefined,
+    paymentStatus: (
+      ['unpaid', 'awaiting_payment', 'submitted', 'confirmed', 'timed_out'] as BookingPaymentStatus[]
+    ).includes(String(data.paymentStatus ?? '') as BookingPaymentStatus)
+      ? (String(data.paymentStatus) as BookingPaymentStatus)
+      : undefined,
+    paymentDeadlineMinutes:
+      typeof data.paymentDeadlineMinutes === 'number' && Number.isFinite(data.paymentDeadlineMinutes)
+        ? data.paymentDeadlineMinutes
+        : undefined,
+    paymentDeadlineAt:
+      typeof data.paymentDeadlineAt === 'string' && data.paymentDeadlineAt.trim()
+        ? data.paymentDeadlineAt.trim()
+        : undefined,
+    transferReference:
+      typeof data.transferReference === 'string' && data.transferReference.trim()
+        ? data.transferReference.trim()
+        : undefined,
+    transferReceipt:
+      data.transferReceipt && typeof data.transferReceipt === 'object'
+        ? (data.transferReceipt as MusafirTravelDocumentMeta)
+        : undefined,
+    transferSubmittedAt:
+      typeof data.transferSubmittedAt === 'string' && data.transferSubmittedAt.trim()
+        ? data.transferSubmittedAt.trim()
+        : undefined,
+    paymentConfirmedAt:
+      typeof data.paymentConfirmedAt === 'string' && data.paymentConfirmedAt.trim()
+        ? data.paymentConfirmedAt.trim()
+        : undefined,
+    paymentConfirmedBy:
+      typeof data.paymentConfirmedBy === 'string' && data.paymentConfirmedBy.trim()
+        ? data.paymentConfirmedBy.trim()
+        : undefined,
+    banksSnapshot: Array.isArray(data.banksSnapshot)
+      ? (data.banksSnapshot as MusafirBankAccount[]).filter(
+          (b) => b && typeof b === 'object' && typeof b.bankName === 'string' && typeof b.accountNumber === 'string',
+        )
+      : undefined,
+  };
+}
+
+/**
+ * Fetches cloud musafirBookings belonging to the signed-in provider (isolated Auth or primary Auth)
+ * or all bookings for verified Musafir admins, strictly matching firestore.rules allow list guards.
+ */
+export async function fetchCloudMusafirBookingsForProvider(
+  knownProviders: MusafirProvider[],
+  knownTrips: MusafirTrip[],
+  options?: { providerOwnerUid?: string; isAdmin?: boolean },
+): Promise<CloudBookingsFetchResult> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return {
+      ok: false,
+      bookings: [],
+      permissionDenied: false,
+      offline: true,
+      errorMessage: 'أوفلاين — تعذّر جلب حجوزات المكتب من السحابة.',
+      source: 'none',
+    };
+  }
+
+  const requestedOwnerUid = options?.providerOwnerUid?.trim() ?? '';
+  const isAdmin = options?.isAdmin === true;
+
+  const tripById = new Map<string, MusafirTrip>();
+  for (const t of knownTrips) tripById.set(t.id, t);
+  const providerById = new Map<string, MusafirProvider>();
+  const providerByOwner = new Map<string, MusafirProvider>();
+  for (const p of knownProviders) {
+    if (p.id.trim()) providerById.set(p.id.trim(), p);
+    if (p.ownerUid.trim()) providerByOwner.set(p.ownerUid.trim(), p);
+  }
+
+  const bookingsMap = new Map<string, MusafirBooking>();
+  let anyQueryOk = false;
+  let sawIsolated = false;
+  let sawPrimary = false;
+  let sawPermDenied = false;
+  let lastErrorMessage: string | undefined;
+
+  // 1. Isolated provider Auth Firestore session (primary path for office dashboard)
+  if (requestedOwnerUid && isLinkedProviderOwnerUid(requestedOwnerUid)) {
+    try {
+      const providerCtx = await getIsolatedProviderFirestore();
+      const isoUid = providerCtx.providerAuth.currentUser?.uid?.trim() ?? '';
+      if (isoUid && isoUid === requestedOwnerUid) {
+        const q = providerCtx.firestoreMod.query(
+          providerCtx.firestoreMod.collection(providerCtx.providerDb, 'musafirBookings'),
+          providerCtx.firestoreMod.where('providerOwnerUid', '==', requestedOwnerUid),
+          providerCtx.firestoreMod.limit(100),
+        );
+        const snap = await providerCtx.firestoreMod.getDocs(q);
+        anyQueryOk = true;
+        sawIsolated = true;
+        for (const d of snap.docs) {
+          bookingsMap.set(
+            d.id,
+            mapCloudBookingDocToMusafirBooking(
+              d.id,
+              d.data() as Record<string, unknown>,
+              tripById,
+              providerById,
+              providerByOwner,
+            ),
+          );
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      lastErrorMessage = msg;
+      const lower = msg.toLowerCase();
+      if (lower.includes('permission-denied') || lower.includes('missing or insufficient permissions')) {
+        sawPermDenied = true;
+      }
+    }
+  }
+
+  // 2. Primary Firebase Auth Firestore session (covers owner signed into main app OR admin)
+  try {
+    const [{ auth, db }, firestore] = await Promise.all([
+      import('../../../lib/firebase'),
+      import('firebase/firestore'),
+    ]);
+    const primaryUid = auth.currentUser?.uid?.trim() ?? '';
+    const canQueryAsOwner = Boolean(
+      primaryUid && requestedOwnerUid && primaryUid === requestedOwnerUid,
+    );
+
+    if (canQueryAsOwner || (primaryUid && isAdmin)) {
+      const q = canQueryAsOwner
+        ? firestore.query(
+            firestore.collection(db, 'musafirBookings'),
+            firestore.where('providerOwnerUid', '==', requestedOwnerUid),
+            firestore.limit(100),
+          )
+        : requestedOwnerUid && isLinkedProviderOwnerUid(requestedOwnerUid)
+          ? firestore.query(
+              firestore.collection(db, 'musafirBookings'),
+              firestore.where('providerOwnerUid', '==', requestedOwnerUid),
+              firestore.limit(100),
+            )
+          : firestore.query(
+              firestore.collection(db, 'musafirBookings'),
+              firestore.limit(100),
+            );
+      const snap = await firestore.getDocs(q);
+      anyQueryOk = true;
+      sawPrimary = true;
+      for (const d of snap.docs) {
+        if (!bookingsMap.has(d.id)) {
+          bookingsMap.set(
+            d.id,
+            mapCloudBookingDocToMusafirBooking(
+              d.id,
+              d.data() as Record<string, unknown>,
+              tripById,
+              providerById,
+              providerByOwner,
+            ),
+          );
+        }
+      }
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    lastErrorMessage = msg;
+    const lower = msg.toLowerCase();
+    if (lower.includes('permission-denied') || lower.includes('missing or insufficient permissions')) {
+      sawPermDenied = true;
+    }
+  }
+
+  if (!anyQueryOk) {
+    return {
+      ok: false,
+      bookings: [],
+      permissionDenied: sawPermDenied,
+      offline: false,
+      errorMessage:
+        lastErrorMessage ||
+        (requestedOwnerUid
+          ? 'الجلسة الحالية غير مطابقة لحساب مالك المكتب (providerOwnerUid) لجلب الحجوزات السحابية.'
+          : 'لا توجد جلسة مكتب مربوطة لجلب الحجوزات السحابية.'),
+      source: 'none',
+    };
+  }
+
+  return {
+    ok: true,
+    bookings: Array.from(bookingsMap.values()).sort((a, b) =>
+      b.createdAt.localeCompare(a.createdAt),
+    ),
+    permissionDenied: false,
+    offline: false,
+    source:
+      sawIsolated && sawPrimary
+        ? 'combined'
+        : sawIsolated
+          ? 'isolated_provider_auth'
+          : 'primary_auth',
+  };
 }
 
 export const MUSAFIR_SUPER_ADMIN_EMAIL = 'eng.shayea@gmail.com';
@@ -2415,6 +2822,99 @@ export async function syncMusafirInquiryMessageToCloud(
       code: 'NETWORK_UNAVAILABLE',
       message: `تعذّر مزامنة رسالة الاستفسار (${raw || 'خطأ شبكة'}).`,
     };
+  }
+}
+
+export async function syncBookingPaymentLifecycleToCloud(
+  booking: MusafirBooking,
+): Promise<{ ok: boolean; code?: 'OFFLINE' | 'PERMISSION_DENIED' | 'ERROR'; message?: string }> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return { ok: false, code: 'OFFLINE', message: 'الجهاز غير متصل بالإنترنت.' };
+  }
+  try {
+    const [{ db }, providerCtx, firestore] = await Promise.all([
+      import('../../../lib/firebase'),
+      getIsolatedProviderFirestore(),
+      import('firebase/firestore'),
+    ]);
+    const isolatedUid = providerCtx.providerAuth.currentUser?.uid?.trim() ?? '';
+    const targetDb =
+      isolatedUid && isolatedUid === (booking.providerOwnerUid ?? '').trim()
+        ? providerCtx.providerDb
+        : db;
+    if (!targetDb) return { ok: false, code: 'ERROR', message: 'Firestore غير متاح.' };
+
+    const ref = firestore.doc(targetDb, 'musafirBookings', booking.id);
+    const payload: Record<string, unknown> = {
+      status: booking.status,
+      updatedAt: firestore.serverTimestamp(),
+    };
+    if (booking.paymentStatus) payload.paymentStatus = booking.paymentStatus;
+    if (typeof booking.paymentDeadlineMinutes === 'number') {
+      payload.paymentDeadlineMinutes = booking.paymentDeadlineMinutes;
+    }
+    if (booking.paymentDeadlineAt) payload.paymentDeadlineAt = booking.paymentDeadlineAt;
+    if (booking.paymentConfirmedAt) payload.paymentConfirmedAt = booking.paymentConfirmedAt;
+    if (booking.paymentConfirmedBy) payload.paymentConfirmedBy = booking.paymentConfirmedBy;
+    if (Array.isArray(booking.banksSnapshot)) payload.banksSnapshot = booking.banksSnapshot.slice(0, 10);
+    if (booking.rejectionReason) payload.rejectionReason = booking.rejectionReason.slice(0, 300);
+    if (booking.cancelledReason) payload.cancelledReason = booking.cancelledReason.slice(0, 300);
+
+    await firestore.updateDoc(ref, payload);
+    return { ok: true };
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err ?? '');
+    if (raw.toLowerCase().includes('permission-denied')) {
+      return { ok: false, code: 'PERMISSION_DENIED', message: raw };
+    }
+    return { ok: false, code: 'ERROR', message: raw };
+  }
+}
+
+export async function syncPassengerTransferToCloud(
+  booking: MusafirBooking,
+): Promise<{ ok: boolean; code?: 'OFFLINE' | 'PERMISSION_DENIED' | 'ERROR'; message?: string }> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return { ok: false, code: 'OFFLINE', message: 'الجهاز غير متصل بالإنترنت.' };
+  }
+  try {
+    const [{ db }, firestore] = await Promise.all([
+      import('../../../lib/firebase'),
+      import('firebase/firestore'),
+    ]);
+    if (!db) return { ok: false, code: 'ERROR', message: 'Firestore غير متاح.' };
+
+    const ref = firestore.doc(db, 'musafirBookings', booking.id);
+    const payload: Record<string, unknown> = {
+      paymentStatus: 'submitted',
+      transferSubmittedAt: booking.transferSubmittedAt || new Date().toISOString(),
+      updatedAt: firestore.serverTimestamp(),
+    };
+    if (booking.transferReference) {
+      payload.transferReference = booking.transferReference.slice(0, 120);
+    }
+    if (booking.transferReceipt) {
+      payload.transferReceipt = {
+        type: booking.transferReceipt.type,
+        fileKey: booking.transferReceipt.fileKey,
+        mimeType: booking.transferReceipt.mimeType,
+        status: booking.transferReceipt.status,
+        uploadedAt: booking.transferReceipt.uploadedAt ?? '',
+        sizeBytes: booking.transferReceipt.sizeBytes ?? 0,
+        storageProvider: booking.transferReceipt.storageProvider ?? 'local_outbox',
+        providerOwnerUid: booking.transferReceipt.providerOwnerUid,
+        uploaderUid: booking.transferReceipt.uploaderUid,
+      };
+    }
+
+    await firestore.updateDoc(ref, payload);
+    return { ok: true };
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err ?? '');
+    if (raw.toLowerCase().includes('permission-denied')) {
+      return { ok: false, code: 'PERMISSION_DENIED', message: raw };
+    }
+    return { ok: false, code: 'ERROR', message: raw };
   }
 }
 

@@ -179,6 +179,9 @@ export function MusafirCreateTripModal({
   });
   const [commissionMode, setCommissionMode] = useState<CommissionMode>(initialCommissionSpec.mode);
   const [commissionValue, setCommissionValue] = useState<number>(initialCommissionSpec.value);
+  const [paymentDeadlineMinutes, setPaymentDeadlineMinutes] = useState<number>(
+    editingTrip?.paymentDeadlineMinutes ?? provider.defaultPaymentDeadlineMinutes ?? 60,
+  );
   const [notes, setNotes] = useState(editingTrip?.notes ?? '');
 
   const [submitting, setSubmitting] = useState(false);
@@ -227,6 +230,7 @@ export function MusafirCreateTripModal({
                   commissionCurrency: currency,
                 }
               : {}),
+            paymentDeadlineMinutes: Math.max(5, Math.min(10080, Number(paymentDeadlineMinutes) || 60)),
             notes,
           },
           effectiveActor,
@@ -278,6 +282,7 @@ export function MusafirCreateTripModal({
                 commissionCurrency: currency,
               }
             : {}),
+          paymentDeadlineMinutes: Math.max(5, Math.min(10080, Number(paymentDeadlineMinutes) || 60)),
           notes,
         },
         effectiveActor,
@@ -751,6 +756,20 @@ export function MusafirCreateTripModal({
               </div>
             </div>
           )}
+
+          <div>
+            <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
+              مهلة التحويل المالي بعد القبول المبدئي (بالدقائق)
+            </label>
+            <input
+              type="number"
+              min={5}
+              max={10080}
+              value={paymentDeadlineMinutes}
+              onChange={(e) => setPaymentDeadlineMinutes(Number(e.target.value))}
+              className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 text-sm font-mono-tabular text-slate-900 dark:text-white"
+            />
+          </div>
 
           <div>
             <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">

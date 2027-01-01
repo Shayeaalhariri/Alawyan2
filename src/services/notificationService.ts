@@ -335,6 +335,7 @@ export function subscribeMyNotifications(
 }
 
 export interface CreateAppNotificationInput {
+  id?: string;
   recipientUid: string;
   recipientRole: UserRole | 'all';
   senderUid: string;
@@ -344,6 +345,9 @@ export interface CreateAppNotificationInput {
   body: string;
   targetSection?: string;
   targetEntityId?: string;
+  inquiryThreadId?: string;
+  tripId?: string;
+  providerId?: string;
 }
 
 export async function createAppNotification(input: CreateAppNotificationInput): Promise<boolean> {
@@ -374,7 +378,12 @@ export async function createAppNotification(input: CreateAppNotificationInput): 
       ? `رسالة: ${cleanBody}`
       : 'لديك إشعار جديد في منصة على وين';
 
-  const id = `ntf_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+  const requestedId = input.id ? sanitizeString(input.id, 128) : '';
+  const hasDeterministicId = Boolean(requestedId && VALID_ID_RE.test(requestedId));
+  const id = hasDeterministicId
+    ? requestedId
+    : `ntf_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+
   const record: Omit<NotificationRecord, 'createdAt' | 'updatedAt'> = {
     id,
     recipientUid,
@@ -391,6 +400,16 @@ export async function createAppNotification(input: CreateAppNotificationInput): 
     isBroadcast: false,
   };
 
+  if (input.inquiryThreadId && VALID_ID_RE.test(input.inquiryThreadId.trim())) {
+    record.inquiryThreadId = input.inquiryThreadId.trim();
+  }
+  if (input.tripId && VALID_ID_RE.test(input.tripId.trim())) {
+    record.tripId = input.tripId.trim();
+  }
+  if (input.providerId && VALID_ID_RE.test(input.providerId.trim())) {
+    record.providerId = input.providerId.trim();
+  }
+
   try {
     await setDoc(doc(db, 'notifications', id), {
       ...record,
@@ -399,6 +418,12 @@ export async function createAppNotification(input: CreateAppNotificationInput): 
     });
     return true;
   } catch (error) {
+    const errCode = (error as { code?: string } | null)?.code;
+    // Outbox retries using a deterministic notification ID cannot overwrite an already-created
+    // notification under allow create rules; treat that case as idempotent success.
+    if (hasDeterministicId && (errCode === 'permission-denied' || errCode === 'already-exists')) {
+      return true;
+    }
     console.error('Failed to create notification:', {
       path: `notifications/${id}`,
       recipientUid,

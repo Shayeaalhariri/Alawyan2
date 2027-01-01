@@ -187,6 +187,7 @@ export function MusafirInquiryModal({
           customerPhone: currentUser.phone,
           templateId: selectedTemplateId,
           text: draftText,
+          tripSnapshot: trip,
         },
         customerActor,
       );
@@ -210,6 +211,13 @@ export function MusafirInquiryModal({
         );
       }
       await onRefresh();
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message
+          ? `تعذّر إرسال الاستفسار: ${err.message}`
+          : 'حدث خطأ غير متوقع أثناء إرسال الاستفسار. يرجى المحاولة مجدداً.';
+      setErrorMsg(msg);
+      onNotify(msg, 'error');
     } finally {
       setSending(false);
     }
@@ -229,12 +237,12 @@ export function MusafirInquiryModal({
   return (
     <div
       dir="rtl"
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-950/65 p-0 sm:p-4 backdrop-blur-[2px]"
+      className="fixed inset-0 z-[70] flex items-end sm:items-center justify-center bg-slate-950/65 p-0 sm:p-4 backdrop-blur-[2px]"
       role="dialog"
       aria-modal="true"
       aria-label="دردشة الاستفسار قبل الحجز"
     >
-      <div className="w-full sm:max-w-2xl max-h-[92vh] flex flex-col rounded-t-2xl sm:rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden">
+      <div className="relative z-10 w-full sm:max-w-2xl max-h-[92dvh] flex flex-col rounded-t-2xl sm:rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden">
         {/* Header */}
         <div className="flex items-start justify-between gap-3 border-b border-slate-200 dark:border-slate-800 px-5 py-3.5 shrink-0">
           <div className="space-y-1 min-w-0">
@@ -409,7 +417,7 @@ export function MusafirInquiryModal({
         {/* Templates + Message Composer */}
         <form
           onSubmit={(e) => void handleSubmit(e)}
-          className="border-t border-slate-200 dark:border-slate-800 px-5 py-3.5 space-y-3 bg-slate-50/70 dark:bg-slate-900/80 shrink-0"
+          className="relative z-10 pointer-events-auto border-t border-slate-200 dark:border-slate-800 px-5 pt-3.5 pb-[calc(0.875rem+env(safe-area-inset-bottom))] space-y-3 bg-slate-50/70 dark:bg-slate-900/80 shrink-0"
         >
           {errorMsg && (
             <div className="rounded-xl border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 px-3 py-2 text-xs font-semibold text-rose-800 dark:text-rose-200">

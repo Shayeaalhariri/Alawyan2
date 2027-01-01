@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   BookOpen,
   Bus,
@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import { getCityNameAr } from '../data/mockMusafirData';
 import {
-  doesBookingBelongToProvider,
+  classifyBookingProviderMatch,
   doesTripBelongToProvider,
 } from '../storage/musafirAuth';
 import {
@@ -37,6 +37,12 @@ import { MusafirCreateTripModal } from './MusafirCreateTripModal';
 import { MusafirDocumentStatusAndPreview } from './MusafirDocumentStatusAndPreview';
 import { MusafirLedgerView } from './MusafirLedgerView';
 import { MusafirProviderInquiriesView } from './MusafirProviderInquiriesView';
+import {
+  MusafirOrdersDiagnosticsNotice,
+  type MusafirBookingsSyncDiag,
+} from './MusafirOrdersDiagnosticsNotice';
+import { MusafirProviderBanksPanel } from './MusafirProviderBanksPanel';
+import { MusafirProviderOrderTransferBox } from './MusafirProviderOrderTransferBox';
 import { MusafirProviderTripCard } from './MusafirProviderTripCard';
 
 interface PersonalBusOrdersPageProps {
@@ -48,6 +54,10 @@ interface PersonalBusOrdersPageProps {
   inquiryMessages?: MusafirInquiryMessage[];
   actor: MusafirActor;
   canEditCommission?: boolean;
+  bookingsSyncDiag?: MusafirBookingsSyncDiag | null;
+  initialSectionTab?: 'orders' | 'inquiries' | 'ledger';
+  initialInquiryThreadId?: string;
+  initialInquiryNonce?: number;
   onRefresh: () => Promise<void> | void;
   onOpenManifest: (trip: MusafirTrip) => void;
   onNotify: (msg: string, tone?: 'info' | 'error' | 'warning') => void;
@@ -62,6 +72,10 @@ export function PersonalBusOrdersPage({
   inquiryMessages = [],
   actor,
   canEditCommission = false,
+  bookingsSyncDiag = null,
+  initialSectionTab,
+  initialInquiryThreadId,
+  initialInquiryNonce,
   onRefresh,
   onOpenManifest,
   onNotify,
@@ -77,11 +91,24 @@ export function PersonalBusOrdersPage({
     [inquiryThreads, provider, providerTripIds],
   );
 
-  const isolatedBookings = useMemo(
-    () =>
-      bookings.filter((b) => doesBookingBelongToProvider(b, provider, providerTripIds)),
-    [bookings, provider, providerTripIds],
-  );
+  const [showExcludedTemporarily, setShowExcludedTemporarily] = useState(false);
+
+  const bookingClassification = useMemo(() => {
+    const matched: MusafirBooking[] = [];
+    const ownerMismatched: MusafirBooking[] = [];
+    for (const b of bookings) {
+      const reason = classifyBookingProviderMatch(b, provider, providerTripIds);
+      if (reason === 'match') matched.push(b);
+      else if (reason === 'owner_uid_mismatch') ownerMismatched.push(b);
+    }
+    return { matched, ownerMismatched };
+  }, [bookings, provider, providerTripIds]);
+
+  const isolatedBookings = showExcludedTemporarily
+    ? [...bookingClassification.matched, ...bookingClassification.ownerMismatched].sort((a, b) =>
+        b.createdAt.localeCompare(a.createdAt),
+      )
+    : bookingClassification.matched;
 
   const pagePermissions = useMemo(
     () =>
@@ -94,7 +121,15 @@ export function PersonalBusOrdersPage({
     [actor, canEditCommission, provider],
   );
 
-  const [sectionTab, setSectionTab] = useState<'orders' | 'inquiries' | 'ledger'>('orders');
+  const [sectionTab, setSectionTab] = useState<'orders' | 'inquiries' | 'ledger'>(
+    initialSectionTab ?? 'orders',
+  );
+
+  useEffect(() => {
+    if (initialSectionTab) {
+      setSectionTab(initialSectionTab);
+    }
+  }, [initialSectionTab, initialInquiryNonce]);
   const [createTripOpen, setCreateTripOpen] = useState(false);
   const [editingTrip, setEditingTrip] = useState<MusafirTrip | null>(null);
   const [rejectingId, setRejectingId] = useState<string | null>(null);
@@ -122,16 +157,41 @@ export function PersonalBusOrdersPage({
     return { totalParcels, activeParcelOrders };
   }, [providerTrips, isolatedBookings]);
 
+  const [actionFeedbackById, setActionFeedbackById] = useState<
+    Record<string, { tone: 'success' | 'warning' | 'error'; text: string }>
+  >({});
+
   const handleAccept = async (bookingId: string, lockFullCharter = false) => {
     setBusyId(bookingId);
+    setActionFeedbackById((prev) => {
+      const next = { ...prev };
+      delete next[bookingId];
+      return next;
+    });
     try {
       const res = await acceptMusafirBooking(bookingId, actor, { lockFullCharter });
-      onNotify(
-        lockFullCharter && res.ok
+      const msg =
+        lockFullCharter && res.ok && !res.alreadyConfirmed && res.cloudSynced !== false && !res.missingDocWarning
           ? 'تم قبول الاستئجار الكامل وإغلاق كافة المقاعد ذرياً مع الحفاظ على عداد الطرود مستقلاً.'
-          : res.message,
-      );
+          : res.message;
+      const tone: 'success' | 'warning' | 'error' = !res.ok
+        ? 'error'
+        : res.alreadyConfirmed || res.cloudSynced === false || Boolean(res.missingDocWarning)
+          ? 'warning'
+          : 'success';
+      setActionFeedbackById((prev) => ({
+        ...prev,
+        [bookingId]: { tone, text: msg },
+      }));
+      onNotify(msg, tone === 'success' ? 'info' : tone);
       await onRefresh();
+    } catch (err) {
+      const errMsg = `UNKNOWN_ERROR: تعذّر تنفيذ قبول الطلب (${err instanceof Error ? err.message : String(err)}).`;
+      setActionFeedbackById((prev) => ({
+        ...prev,
+        [bookingId]: { tone: 'error', text: errMsg },
+      }));
+      onNotify(errMsg, 'error');
     } finally {
       setBusyId(null);
     }
@@ -274,6 +334,8 @@ export function PersonalBusOrdersPage({
           threads={inquiryThreads}
           messages={inquiryMessages}
           actor={actor}
+          initialThreadId={initialInquiryThreadId}
+          initialThreadNonce={initialInquiryNonce}
           onRefresh={onRefresh}
           onNotify={onNotify}
         />
@@ -346,6 +408,25 @@ export function PersonalBusOrdersPage({
           طلبات المقاعد والاستئجار الكامل والطرود ({isolatedBookings.length})
         </h3>
 
+        <MusafirProviderBanksPanel
+          provider={provider}
+          actor={actor}
+          onSaved={onRefresh}
+          onNotify={onNotify}
+        />
+
+        <MusafirOrdersDiagnosticsNotice
+          visibleCount={bookingClassification.matched.length}
+          occupiedSeatsOnTrips={Math.max(0, seatSummary.total - seatSummary.remaining)}
+          totalSeatsOnTrips={seatSummary.total}
+          excludedByTripFilter={0}
+          excludedByOwnerMismatch={bookingClassification.ownerMismatched.length}
+          bookingsSyncDiag={bookingsSyncDiag}
+          showingExcludedTemporarily={showExcludedTemporarily}
+          onToggleShowExcluded={() => setShowExcludedTemporarily((v) => !v)}
+          onRefresh={onRefresh}
+        />
+
         {isolatedBookings.length === 0 ? (
           <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-8 text-center text-xs text-slate-500 dark:text-slate-400">
             لا توجد طلبات واردة لهذا الباص حالياً.
@@ -353,7 +434,10 @@ export function PersonalBusOrdersPage({
         ) : (
           isolatedBookings.map((bk) => {
             const isActionable =
-              bk.status !== 'cancelled' && bk.status !== 'rejected' && bk.status !== 'no_show';
+              bk.status !== 'cancelled' &&
+              bk.status !== 'rejected' &&
+              bk.status !== 'cancelled_payment_timeout' &&
+              bk.status !== 'no_show';
             const isFullCharter = bk.kind === 'full_vehicle';
             return (
               <div
@@ -411,11 +495,33 @@ export function PersonalBusOrdersPage({
                       onNotify={onNotify}
                       onAuditUpdated={onRefresh}
                     />
+
+                    <MusafirProviderOrderTransferBox
+                      booking={bk}
+                      actor={actor}
+                      onUpdated={onRefresh}
+                      onNotify={onNotify}
+                      onExpired={onRefresh}
+                    />
                   </div>
 
                   {isActionable && (
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      {isFullCharter ? (
+                      {bk.status === 'confirmed' ? (
+                        <button
+                          type="button"
+                          disabled
+                          title="هذا الطلب مؤكد بالفعل"
+                          className="min-h-[40px] px-3.5 rounded-xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 text-xs font-bold flex items-center gap-1 cursor-not-allowed"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          <span>مؤكد</span>
+                        </button>
+                      ) : bk.status === 'awaiting_payment' ? (
+                        <span className="min-h-[40px] px-3 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 text-xs font-bold flex items-center">
+                          بانتظار التحويل
+                        </span>
+                      ) : isFullCharter ? (
                         <button
                           type="button"
                           disabled={busyId === bk.id || !pagePermissions.canAcceptOrders}
@@ -426,7 +532,7 @@ export function PersonalBusOrdersPage({
                           className="min-h-[40px] px-3.5 rounded-xl bg-amber-700 hover:bg-amber-800 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
                         >
                           <Lock className="w-3.5 h-3.5" />
-                          <span>إغلاق كامل المقاعد وقبول الاستئجار</span>
+                          <span>{busyId === bk.id ? 'جارٍ القبول...' : 'إغلاق كامل المقاعد وقبول الاستئجار'}</span>
                         </button>
                       ) : (
                         <button
@@ -439,7 +545,7 @@ export function PersonalBusOrdersPage({
                           className="min-h-[40px] px-3.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold flex items-center gap-1 disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
                         >
                           <Check className="w-3.5 h-3.5" />
-                          <span>قبول</span>
+                          <span>{busyId === bk.id ? 'جارٍ القبول...' : 'قبول'}</span>
                         </button>
                       )}
 
@@ -470,6 +576,21 @@ export function PersonalBusOrdersPage({
                     </div>
                   )}
                 </div>
+
+                {actionFeedbackById[bk.id] && (
+                  <p
+                    role={actionFeedbackById[bk.id].tone === 'error' ? 'alert' : 'status'}
+                    className={`rounded-xl border px-3 py-2 text-xs font-bold ${
+                      actionFeedbackById[bk.id].tone === 'error'
+                        ? 'border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-200'
+                        : actionFeedbackById[bk.id].tone === 'warning'
+                          ? 'border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200'
+                          : 'border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-900 dark:text-emerald-200'
+                    }`}
+                  >
+                    {actionFeedbackById[bk.id].text}
+                  </p>
+                )}
 
                 {noShowId === bk.id && (
                   <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">

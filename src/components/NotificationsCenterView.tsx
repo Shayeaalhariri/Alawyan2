@@ -461,16 +461,18 @@ export const NotificationsCenterView: React.FC<NotificationsCenterViewProps> = (
               <div className="flex items-start gap-3 min-w-0">
                 <div
                   className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 mt-0.5 ${
-                    n.isBroadcast
+                    n.isBroadcast || n.type === 'musafir_booking_timeout'
                       ? 'bg-amber-100 dark:bg-amber-900/50 text-amber-700 dark:text-amber-300'
-                      : n.type === 'chat_message'
+                      : n.type === 'musafir_booking_rejected'
+                      ? 'bg-rose-100 dark:bg-rose-900/40 text-rose-700 dark:text-rose-300'
+                      : n.type === 'chat_message' || n.type === 'musafir_inquiry_message'
                       ? 'bg-sky-100 dark:bg-sky-900/40 text-sky-700 dark:text-sky-300'
                       : 'bg-teal-100 dark:bg-teal-900/50 text-teal-800 dark:text-teal-300'
                   }`}
                 >
-                  {n.isBroadcast ? (
+                  {n.isBroadcast || n.type === 'musafir_booking_timeout' || n.type === 'musafir_booking_rejected' ? (
                     <ShieldAlert className="w-4 h-4" />
-                  ) : n.type === 'chat_message' ? (
+                  ) : n.type === 'chat_message' || n.type === 'musafir_inquiry_message' ? (
                     <MessageCircle className="w-4 h-4" />
                   ) : (
                     <Navigation className="w-4 h-4" />

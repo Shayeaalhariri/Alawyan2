@@ -12,6 +12,7 @@ import {
   Loader2,
   Lock,
   LogOut,
+  RefreshCw,
   RotateCcw,
   Search,
   Settings2,
@@ -22,6 +23,7 @@ import {
 import type { User } from 'firebase/auth';
 import { MUSAFIR_CITIES } from '../data/mockMusafirData';
 import {
+  fetchCloudMusafirBookingsForProvider,
   fetchPublishedCloudMusafirTrips,
   isMusafirProductionEnv,
   isRealFirebaseProviderMode,
@@ -38,7 +40,9 @@ import {
   type VerifiedMusafirAdminSession,
 } from '../storage/musafirAuth';
 import {
+  cacheCloudMusafirTrips,
   cancelMusafirBooking,
+  expireTimedOutMusafirBookings,
   getMusafirAuditLogs,
   getMusafirBookings,
   getMusafirInquiryMessages,
@@ -54,11 +58,13 @@ import {
   reconcileHistoricalBookingsToLedger,
   resetMusafirDemoData,
   updateBookingSettlementStatus,
+  upsertCloudMusafirBookings,
   type MusafirActor,
 } from '../storage/musafirDb';
 import {
   createFirestoreMusafirAdapter,
   flushMusafirOutbox,
+  syncSingleBookingOutbox,
 } from '../storage/musafirSync';
 import {
   BOOKING_STATUS_LABELS,
@@ -78,6 +84,7 @@ import {
   type MusafirProvider,
   type MusafirSyncSummary,
   type MusafirTrip,
+  type RequiredDocumentType,
   type SettlementStatus,
 } from '../types/musafir';
 import { formatCurrencyAmount } from '../utils/musafirFinance';
@@ -94,6 +101,8 @@ import { MusafirAuditPanel } from './MusafirAuditPanel';
 import { MusafirBookingModal } from './MusafirBookingModal';
 import { MusafirInquiryModal } from './MusafirInquiryModal';
 import { MusafirManifestPrintView } from './MusafirManifestPrintView';
+import type { MusafirBookingsSyncDiag } from './MusafirOrdersDiagnosticsNotice';
+import { MusafirPassengerTransferCard } from './MusafirPassengerTransferCard';
 import { MusafirProviderLogin } from './MusafirProviderLogin';
 import { MusafirProviderManager } from './MusafirProviderManager';
 import { MusafirTripCard } from './MusafirTripCard';
@@ -107,6 +116,14 @@ interface MusafirScreenProps {
     phone: string;
   };
   isOnline: boolean;
+  initialInquiryTarget?: {
+    targetRole: 'customer' | 'provider';
+    threadId: string;
+    bookingId?: string;
+    openSection?: 'inquiry' | 'orders' | 'bookings';
+    nonce: number;
+  } | null;
+  onConsumeInquiryTarget?: () => void;
   onSwitchToLocal: () => void;
 }
 
@@ -120,6 +137,8 @@ const FILTER_TABS: Array<{ id: MusafirFilterTab; label: string }> = [
 export default function MusafirScreen({
   currentUser,
   isOnline,
+  initialInquiryTarget,
+  onConsumeInquiryTarget,
   onSwitchToLocal,
 }: MusafirScreenProps) {
   const [trips, setTrips] = useState<MusafirTrip[]>([]);
@@ -148,15 +167,25 @@ export default function MusafirScreen({
   const [travelDate, setTravelDate] = useState('');
 
   const [activeBookingTripId, setActiveBookingTripId] = useState<string | null>(null);
+  const [activeBookingTripSnapshot, setActiveBookingTripSnapshot] = useState<MusafirTrip | null>(null);
   const [activeBookingInquiryThreadId, setActiveBookingInquiryThreadId] = useState<string | null>(null);
+  const [activeBookingRequiredDocType, setActiveBookingRequiredDocType] =
+    useState<RequiredDocumentType | undefined>(undefined);
   const [activeInquiryTripId, setActiveInquiryTripId] = useState<string | null>(null);
+  const [activeInquiryTripSnapshot, setActiveInquiryTripSnapshot] = useState<MusafirTrip | null>(null);
+  const [providerInquiryDeepLink, setProviderInquiryDeepLink] = useState<{
+    threadId: string;
+    nonce: number;
+  } | null>(null);
   const [activeManifest, setActiveManifest] = useState<MusafirManifest | null>(null);
   const [statusNotice, setStatusNotice] = useState<{
     tone: 'info' | 'error' | 'warning';
     text: string;
   } | null>(null);
   const [syncing, setSyncing] = useState(false);
+  const [retryingBookingId, setRetryingBookingId] = useState<string | null>(null);
   const [lastSyncSummary, setLastSyncSummary] = useState<MusafirSyncSummary | null>(null);
+  const [bookingsSyncDiag, setBookingsSyncDiag] = useState<MusafirBookingsSyncDiag | null>(null);
   const [uiUpdateCheck, setUiUpdateCheck] = useState<MusafirUiUpdateCheck | null>(null);
   const [uiUpdateDismissed, setUiUpdateDismissed] = useState(false);
 
@@ -223,6 +252,7 @@ export default function MusafirScreen({
   const refreshAll = useCallback(async () => {
     await purgeSandboxMusafirProviders();
     await reconcileHistoricalBookingsToLedger();
+    await expireTimedOutMusafirBookings();
     const [
       loadedProviders,
       loadedBookings,
@@ -326,6 +356,60 @@ export default function MusafirScreen({
       `${a.departureDate} ${a.departureTime}`.localeCompare(`${b.departureDate} ${b.departureTime}`),
     );
 
+    if (mergedRealTrips.length > 0) {
+      await cacheCloudMusafirTrips(mergedRealTrips);
+    }
+
+    // Pull real cloud bookings for the signed-in provider (or admin) so incoming
+    // orders placed on other devices/sessions appear alongside the cloud trip state.
+    let mergedBookings = loadedBookings;
+    if (targetProviderOwnerUid || verifiedAdminSession?.isAdmin) {
+      const cloudBookingsRes = await fetchCloudMusafirBookingsForProvider(
+        loadedProviders,
+        mergedRealTrips,
+        {
+          providerOwnerUid: targetProviderOwnerUid || undefined,
+          isAdmin: verifiedAdminSession?.isAdmin === true,
+        },
+      );
+      setBookingsSyncDiag({
+        ok: cloudBookingsRes.ok,
+        fetchedCount: cloudBookingsRes.bookings.length,
+        permissionDenied: cloudBookingsRes.permissionDenied,
+        offline: cloudBookingsRes.offline,
+        errorMessage: cloudBookingsRes.errorMessage,
+        source: cloudBookingsRes.source,
+        checkedAt: new Date().toISOString(),
+      });
+      if (cloudBookingsRes.ok && cloudBookingsRes.bookings.length > 0) {
+        await upsertCloudMusafirBookings(cloudBookingsRes.bookings);
+        const byId = new Map<string, MusafirBooking>();
+        for (const lb of loadedBookings) {
+          byId.set(lb.id, lb);
+        }
+        for (const cb of cloudBookingsRes.bookings) {
+          const existingLocal = byId.get(cb.id);
+          if (existingLocal && existingLocal.syncState !== 'synced') {
+            continue;
+          }
+          byId.set(cb.id, {
+            ...existingLocal,
+            ...cb,
+            routeSummary: cb.routeSummary || existingLocal?.routeSummary || cb.tripId,
+            departureDate: cb.departureDate || existingLocal?.departureDate || '',
+            departureTime: cb.departureTime || existingLocal?.departureTime || '',
+            vehicleLabel: cb.vehicleLabel || existingLocal?.vehicleLabel || '',
+            syncState: 'synced',
+          });
+        }
+        mergedBookings = Array.from(byId.values()).sort((a, b) =>
+          b.createdAt.localeCompare(a.createdAt),
+        );
+      }
+    } else {
+      setBookingsSyncDiag(null);
+    }
+
     const realExists = mergedRealTrips.length > 0;
     const allowMocks = shouldShowMockMusafirTrips({
       isProduction: isProdEnv,
@@ -341,14 +425,21 @@ export default function MusafirScreen({
     setShowingMockTrips(allowMocks);
     setTrips(finalTrips);
     setProviders(loadedProviders);
-    setBookings(loadedBookings);
+    setBookings(mergedBookings);
     setLedgerEntries(loadedLedgerEntries);
     setInquiryThreads(loadedInquiryThreads);
     setInquiryMessages(loadedInquiryMessages);
     setAuditLogs(loadedLogs);
     setOutboxItems(loadedOutbox);
     setLoading(false);
-  }, [isOnline, isProdEnv, sandboxEnabled, firebaseProviderUser?.uid, sandboxSessionProviderId]);
+  }, [
+    isOnline,
+    isProdEnv,
+    sandboxEnabled,
+    firebaseProviderUser?.uid,
+    sandboxSessionProviderId,
+    verifiedAdminSession?.isAdmin,
+  ]);
 
   useEffect(() => {
     void refreshAll();
@@ -388,14 +479,41 @@ export default function MusafirScreen({
   const unlinkedAuthUser =
     firebaseProviderUser && !firebaseMatch.provider ? firebaseProviderUser : null;
 
+  const isSystemOwner = verifiedAdminSession?.isAdmin === true;
+
   const adminActor: MusafirActor = useMemo(
     () => ({
       uid: verifiedAdminSession?.uid || currentUser.uid,
       label: currentUser.fullName || 'مستخدم مسافر',
-      isAdmin: verifiedAdminSession?.isAdmin === true,
+      isAdmin: isSystemOwner,
     }),
-    [verifiedAdminSession?.uid, verifiedAdminSession?.isAdmin, currentUser.uid, currentUser.fullName],
+    [verifiedAdminSession?.uid, isSystemOwner, currentUser.uid, currentUser.fullName],
   );
+
+  // Route-level security gate: block provider/passenger accounts from staying on admin-only views
+  useEffect(() => {
+    if (adminSessionLoading) return;
+    if (!isSystemOwner) {
+      if (workspaceMode === 'providers') {
+        setWorkspaceMode('passenger');
+      }
+      if (viewTab === 'audit') {
+        setViewTab('trips');
+      }
+    }
+  }, [adminSessionLoading, isSystemOwner, workspaceMode, viewTab]);
+
+  // Safe periodic check for expired awaiting_payment bookings while mounted
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      void expireTimedOutMusafirBookings().then((res) => {
+        if (res.expiredCount > 0) {
+          void refreshAll();
+        }
+      });
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [refreshAll]);
 
   const providerActor: MusafirActor | null = useMemo(
     () =>
@@ -453,14 +571,114 @@ export default function MusafirScreen({
   };
 
   const activeBookingTrip = useMemo(
-    () => trips.find((t) => t.id === activeBookingTripId) ?? null,
-    [trips, activeBookingTripId],
+    () =>
+      trips.find((t) => t.id === activeBookingTripId) ??
+      (activeBookingTripSnapshot?.id === activeBookingTripId ? activeBookingTripSnapshot : null),
+    [trips, activeBookingTripId, activeBookingTripSnapshot],
   );
 
   const activeInquiryTrip = useMemo(
-    () => trips.find((t) => t.id === activeInquiryTripId) ?? null,
-    [trips, activeInquiryTripId],
+    () =>
+      trips.find((t) => t.id === activeInquiryTripId) ??
+      (activeInquiryTripSnapshot?.id === activeInquiryTripId ? activeInquiryTripSnapshot : null),
+    [trips, activeInquiryTripId, activeInquiryTripSnapshot],
   );
+
+  useEffect(() => {
+    if (!initialInquiryTarget || loading) return;
+    if (initialInquiryTarget.openSection === 'orders') {
+      setWorkspaceMode('orders');
+      onConsumeInquiryTarget?.();
+      return;
+    }
+    if (initialInquiryTarget.openSection === 'bookings') {
+      setWorkspaceMode('passenger');
+      setViewTab('bookings');
+      onConsumeInquiryTarget?.();
+      return;
+    }
+    if (initialInquiryTarget.targetRole === 'provider') {
+      setWorkspaceMode('orders');
+      setProviderInquiryDeepLink({
+        threadId: initialInquiryTarget.threadId,
+        nonce: initialInquiryTarget.nonce,
+      });
+      onConsumeInquiryTarget?.();
+      return;
+    }
+
+    let cancelled = false;
+    const openCustomerThread = async () => {
+      setWorkspaceMode('passenger');
+      let targetThread = inquiryThreads.find((t) => t.id === initialInquiryTarget.threadId);
+      if (!targetThread) {
+        const freshThreads = await getMusafirInquiryThreads();
+        if (cancelled) return;
+        setInquiryThreads(freshThreads);
+        targetThread = freshThreads.find((t) => t.id === initialInquiryTarget.threadId);
+      }
+      if (!targetThread) {
+        notifyStatus('تم فتح مسافر، لكن تعذّر العثور على سجل الاستفسار محلياً حالياً.', 'warning');
+        onConsumeInquiryTarget?.();
+        return;
+      }
+
+      const matchedTrip = trips.find((t) => t.id === targetThread!.tripId);
+      const matchedProvider = providers.find((p) => p.id === targetThread!.providerId);
+      const fallbackTrip: MusafirTrip = matchedTrip ?? {
+        id: targetThread.tripId,
+        providerId: targetThread.providerId,
+        providerOwnerUid: targetThread.providerOwnerUid,
+        provider: matchedProvider ?? {
+          id: targetThread.providerId,
+          ownerUid: targetThread.providerOwnerUid,
+          username: targetThread.providerId,
+          role: 'musafir_provider',
+          authLinkMode: 'firebase_auth',
+          providerType: 'agency',
+          verificationStatus: 'verified',
+          name: targetThread.providerName || 'مكتب السفريات',
+          phone: '',
+          branchCityId: 'aden',
+          isActive: true,
+          rating: 5,
+          completedTrips: 0,
+          commissionRate: 0.05,
+          defaultCollectedBy: 'office',
+        },
+        vehicleCategory: 'coach_bus',
+        vehicleModelLabel: targetThread.routeSummary || 'رحلة مسافر',
+        plateNumber: '',
+        amenities: [],
+        bookingModel: 'seat_fixed',
+        originCityId: 'aden',
+        destinationCityId: 'sanaa',
+        stops: [],
+        departureDate: targetThread.departureDate,
+        departureTime: targetThread.departureTime,
+        estimatedArrivalTime: '',
+        estimatedDurationLabel: targetThread.routeSummary || 'حسب المسار',
+        currency: 'YER',
+        seatPrice: 0,
+        allowFullCharter: false,
+        supportsParcels: false,
+        totalSeats: 0,
+        seats: [],
+        parcelCount: 0,
+        requiredDocumentType: targetThread.requiredDocumentType,
+        updatedAt: targetThread.updatedAt,
+        version: 1,
+      };
+      setActiveInquiryTripSnapshot(fallbackTrip);
+      setActiveInquiryTripId(fallbackTrip.id);
+      onConsumeInquiryTarget?.();
+    };
+
+    void openCustomerThread();
+    return () => {
+      cancelled = true;
+    };
+  }, [initialInquiryTarget, loading, inquiryThreads, trips, providers, notifyStatus, onConsumeInquiryTarget]);
 
   const filteredTrips = useMemo(() => {
     return trips.filter((trip) => {
@@ -581,6 +799,33 @@ export default function MusafirScreen({
     }
   };
 
+  const handleRetryBookingSync = async (bookingId: string) => {
+    setRetryingBookingId(bookingId);
+    try {
+      const adapter = createFirestoreMusafirAdapter();
+      const res = await syncSingleBookingOutbox(bookingId, adapter, { isOnline });
+      if (res.status === 'synced') {
+        notifyStatus(res.message, 'info');
+      } else if (res.status === 'pending') {
+        notifyStatus(
+          `${res.code ? `[${res.code}] ` : ''}${res.message}`,
+          'warning',
+        );
+      } else {
+        notifyStatus(
+          `${res.code ? `[${res.code}] ` : ''}${res.message}`,
+          'error',
+        );
+      }
+      await refreshAll();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      notifyStatus(`تعذّرت إعادة إرسال الحجز للمكتب: ${msg}`, 'error');
+    } finally {
+      setRetryingBookingId(null);
+    }
+  };
+
   const handleResetDemo = async () => {
     await resetMusafirDemoData();
     setLastSyncSummary(null);
@@ -625,20 +870,22 @@ export default function MusafirScreen({
           >
             عرض الرحلات والحجز
           </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={workspaceMode === 'providers'}
-            onClick={() => setWorkspaceMode('providers')}
-            className={`min-h-[42px] px-3.5 rounded-xl text-xs font-bold border flex items-center gap-1.5 transition-colors cursor-pointer ${
-              workspaceMode === 'providers'
-                ? 'bg-slate-900 text-white border-slate-900 dark:bg-teal-600 dark:border-teal-600'
-                : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
-            }`}
-          >
-            <Settings2 className="w-3.5 h-3.5" />
-            <span>إدارة المزوّدين والحسابات</span>
-          </button>
+          {isSystemOwner && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={workspaceMode === 'providers'}
+              onClick={() => setWorkspaceMode('providers')}
+              className={`min-h-[42px] px-3.5 rounded-xl text-xs font-bold border flex items-center gap-1.5 transition-colors cursor-pointer ${
+                workspaceMode === 'providers'
+                  ? 'bg-slate-900 text-white border-slate-900 dark:bg-teal-600 dark:border-teal-600'
+                  : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+              }`}
+            >
+              <Settings2 className="w-3.5 h-3.5" />
+              <span>إدارة المزوّدين والحسابات</span>
+            </button>
+          )}
           <button
             type="button"
             role="tab"
@@ -682,18 +929,20 @@ export default function MusafirScreen({
             <ClipboardList className="w-3.5 h-3.5" />
             <span>حجوزاتي ({activeBookingsCount})</span>
           </button>
-          <button
-            type="button"
-            onClick={() => setViewTab('audit')}
-            className={`min-h-[40px] px-3.5 rounded-xl text-xs font-bold border flex items-center gap-1.5 transition-colors cursor-pointer ${
-              viewTab === 'audit'
-                ? 'bg-teal-700 text-white border-teal-700 dark:bg-teal-600 dark:border-teal-600'
-                : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
-            }`}
-          >
-            <History className="w-3.5 h-3.5" />
-            <span>التدقيق والمزامنة{pendingSyncCount > 0 ? ` (${pendingSyncCount})` : ''}</span>
-          </button>
+          {isSystemOwner && (
+            <button
+              type="button"
+              onClick={() => setViewTab('audit')}
+              className={`min-h-[40px] px-3.5 rounded-xl text-xs font-bold border flex items-center gap-1.5 transition-colors cursor-pointer ${
+                viewTab === 'audit'
+                  ? 'bg-teal-700 text-white border-teal-700 dark:bg-teal-600 dark:border-teal-600'
+                  : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+              }`}
+            >
+              <History className="w-3.5 h-3.5" />
+              <span>التدقيق والمزامنة{pendingSyncCount > 0 ? ` (${pendingSyncCount})` : ''}</span>
+            </button>
+          )}
         </div>
       )}
 
@@ -755,7 +1004,7 @@ export default function MusafirScreen({
         </div>
       )}
 
-      {workspaceMode === 'providers' ? (
+      {workspaceMode === 'providers' && isSystemOwner ? (
         <MusafirProviderManager
           providers={providers}
           trips={trips}
@@ -874,6 +1123,10 @@ export default function MusafirScreen({
                   inquiryMessages={inquiryMessages}
                   actor={providerActor}
                   canEditCommission={screenPerms.canEditCommission}
+                  bookingsSyncDiag={bookingsSyncDiag}
+                  initialSectionTab={providerInquiryDeepLink ? 'inquiries' : undefined}
+                  initialInquiryThreadId={providerInquiryDeepLink?.threadId}
+                  initialInquiryNonce={providerInquiryDeepLink?.nonce}
                   onRefresh={refreshAll}
                   onOpenManifest={(t) => {
                     void handleOpenManifest(t);
@@ -890,6 +1143,10 @@ export default function MusafirScreen({
                   inquiryMessages={inquiryMessages}
                   actor={providerActor}
                   canEditCommission={screenPerms.canEditCommission}
+                  bookingsSyncDiag={bookingsSyncDiag}
+                  initialSectionTab={providerInquiryDeepLink ? 'inquiries' : undefined}
+                  initialInquiryThreadId={providerInquiryDeepLink?.threadId}
+                  initialInquiryNonce={providerInquiryDeepLink?.nonce}
                   onRefresh={refreshAll}
                   onOpenManifest={(t) => {
                     void handleOpenManifest(t);
@@ -906,6 +1163,10 @@ export default function MusafirScreen({
                   inquiryMessages={inquiryMessages}
                   actor={providerActor}
                   canEditCommission={screenPerms.canEditCommission}
+                  bookingsSyncDiag={bookingsSyncDiag}
+                  initialSectionTab={providerInquiryDeepLink ? 'inquiries' : undefined}
+                  initialInquiryThreadId={providerInquiryDeepLink?.threadId}
+                  initialInquiryNonce={providerInquiryDeepLink?.nonce}
                   onRefresh={refreshAll}
                   onOpenManifest={(t) => {
                     void handleOpenManifest(t);
@@ -1081,9 +1342,14 @@ export default function MusafirScreen({
                   trip={trip}
                   onBook={(t) => {
                     setActiveBookingInquiryThreadId(null);
+                    setActiveBookingRequiredDocType(undefined);
+                    setActiveBookingTripSnapshot(t);
                     setActiveBookingTripId(t.id);
                   }}
-                  onInquire={(t) => setActiveInquiryTripId(t.id)}
+                  onInquire={(t) => {
+                    setActiveInquiryTripSnapshot(t);
+                    setActiveInquiryTripId(t.id);
+                  }}
                   onOpenManifest={(t) => {
                     void handleOpenManifest(t);
                   }}
@@ -1136,120 +1402,194 @@ export default function MusafirScreen({
               </p>
             </div>
           ) : (
-            bookings.map((bk) => (
-              <div
-                key={bk.id}
-                className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
-              >
-                <div className="space-y-1 min-w-0">
-                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-sm">
-                    <span className="font-mono-tabular font-extrabold text-teal-800 dark:text-teal-300">
-                      {bk.referenceCode}
-                    </span>
-                    <span aria-hidden="true" className="text-slate-400">·</span>
-                    <span className="font-bold text-slate-900 dark:text-white">
-                      {bk.routeSummary}
-                    </span>
-                    <span aria-hidden="true" className="text-slate-400">·</span>
-                    <span
-                      className={`text-xs font-semibold ${
-                        bk.status === 'cancelled' || bk.status === 'rejected'
-                          ? 'text-rose-700 dark:text-rose-400'
-                          : bk.status === 'pending_negotiation'
-                            ? 'text-amber-700 dark:text-amber-400'
-                            : 'text-emerald-700 dark:text-emerald-400'
-                      }`}
-                    >
-                      {BOOKING_STATUS_LABELS[bk.status]}
-                    </span>
-                    <span aria-hidden="true" className="text-slate-400">·</span>
-                    <span
-                      className={`text-[11px] font-medium ${
-                        bk.syncState === 'conflict'
-                          ? 'text-rose-700 dark:text-rose-400 font-bold'
-                          : bk.syncState === 'synced'
-                            ? 'text-emerald-700 dark:text-emerald-400'
-                            : 'text-slate-500 dark:text-slate-400'
-                      }`}
-                    >
-                      {bk.syncState === 'conflict'
-                        ? 'تعارض سعة'
-                        : bk.syncState === 'synced'
-                          ? 'متزامن'
-                          : 'بانتظار المزامنة'}
-                    </span>
-                  </div>
+            bookings.map((bk) => {
+              const outboxItem = outboxItems.find(
+                (o) =>
+                  o.type === 'create_booking' &&
+                  (o.bookingId === bk.id || o.idempotencyKey === `${bk.id}:create`),
+              );
+              const isCloudSynced =
+                bk.syncState === 'synced' || outboxItem?.status === 'synced';
+              const syncCode = outboxItem?.conflictCode;
+              const isSyncConflict =
+                !isCloudSynced &&
+                (bk.syncState === 'conflict' ||
+                  outboxItem?.status === 'conflict' ||
+                  syncCode === 'OWNER_UID_MISMATCH');
+              const isSyncFailed =
+                !isCloudSynced && !isSyncConflict && outboxItem?.status === 'failed';
+              const syncErrorText = outboxItem?.lastError || bk.lastSyncError;
+              const isRetryingThis = retryingBookingId === bk.id;
 
-                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-600 dark:text-slate-400">
-                    <span>
-                      {bk.kind === 'parcel'
-                        ? `طرد (${bk.shipment?.weightKg ?? 0} كجم) إلى ${bk.shipment?.recipientName ?? ''}`
-                        : bk.kind === 'full_vehicle'
-                          ? `مركبة كاملة (${bk.seatNumbers.length} مقاعد مقفلة) — ${bk.passenger?.fullName ?? ''}`
-                          : `مقاعد: ${bk.seatNumbers.join(', ')} — ${bk.passenger?.fullName ?? ''}`}
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span>{CUSTOMER_TYPE_LABELS[bk.customerType]}</span>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-mono-tabular">
-                      {bk.departureDate} ({bk.departureTime})
-                    </span>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
-                    <span className="font-mono-tabular font-bold text-slate-800 dark:text-slate-200">
-                      {formatCurrencyAmount(bk.financials.subtotalAmount, bk.financials.currency)}
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-mono-tabular">
-                      عمولة: {formatCurrencyAmount(bk.financials.commissionAmount, bk.financials.currency)}
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span>{COLLECTED_BY_LABELS[bk.financials.collectedBy]}</span>
-                    <span aria-hidden="true">·</span>
-                    <span>{SETTLEMENT_STATUS_LABELS[bk.financials.settlementStatus]}</span>
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  {bk.status !== 'cancelled' && (
-                    <>
-                      <select
-                        aria-label={`تحديث حالة التسوية للحجز ${bk.referenceCode}`}
-                        value={bk.financials.settlementStatus}
-                        onChange={(e) => {
-                          void handleSettlementChange(bk.id, e.target.value as SettlementStatus);
-                        }}
-                        className="min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2.5 text-xs font-semibold text-slate-800 dark:text-slate-200"
+              return (
+                <div
+                  key={bk.id}
+                  className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
+                >
+                  <div className="space-y-1 min-w-0">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-sm">
+                      <span className="font-mono-tabular font-extrabold text-teal-800 dark:text-teal-300">
+                        {bk.referenceCode}
+                      </span>
+                      <span aria-hidden="true" className="text-slate-400">·</span>
+                      <span className="font-bold text-slate-900 dark:text-white">
+                        {bk.routeSummary}
+                      </span>
+                      <span aria-hidden="true" className="text-slate-400">·</span>
+                      <span
+                        className={`text-xs font-semibold ${
+                          bk.status === 'cancelled' ||
+                          bk.status === 'rejected' ||
+                          bk.status === 'cancelled_payment_timeout'
+                            ? 'text-rose-700 dark:text-rose-400'
+                            : bk.status === 'pending_negotiation' || bk.status === 'awaiting_payment'
+                              ? 'text-amber-700 dark:text-amber-400'
+                              : 'text-emerald-700 dark:text-emerald-400'
+                        }`}
                       >
-                        {(Object.keys(SETTLEMENT_STATUS_LABELS) as SettlementStatus[]).map((st) => (
-                          <option key={st} value={st}>
-                            {SETTLEMENT_STATUS_LABELS[st]}
-                          </option>
-                        ))}
-                      </select>
+                        {BOOKING_STATUS_LABELS[bk.status]}
+                      </span>
+                      <span aria-hidden="true" className="text-slate-400">·</span>
+                      <span
+                        className={`text-[11px] font-bold ${
+                          isCloudSynced
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : isSyncConflict || isSyncFailed
+                              ? 'text-rose-700 dark:text-rose-400'
+                              : 'text-amber-700 dark:text-amber-400'
+                        }`}
+                      >
+                        {isCloudSynced
+                          ? 'مزامَن سحابياً مع المكتب'
+                          : isSyncConflict
+                            ? `تعارض إرسال${syncCode ? ` (${syncCode})` : ''}`
+                            : isSyncFailed
+                              ? `تعذّر الإرسال للمكتب${syncCode ? ` (${syncCode})` : ''}`
+                              : 'بانتظار المزامنة (Outbox)'}
+                      </span>
+                    </div>
 
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-600 dark:text-slate-400">
+                      <span>
+                        {bk.kind === 'parcel'
+                          ? `طرد (${bk.shipment?.weightKg ?? 0} كجم) إلى ${bk.shipment?.recipientName ?? ''}`
+                          : bk.kind === 'full_vehicle'
+                            ? `مركبة كاملة (${bk.seatNumbers.length} مقاعد مقفلة) — ${bk.passenger?.fullName ?? ''}`
+                            : `مقاعد: ${bk.seatNumbers.join(', ')} — ${bk.passenger?.fullName ?? ''}`}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span>{CUSTOMER_TYPE_LABELS[bk.customerType]}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono-tabular">
+                        {bk.departureDate} ({bk.departureTime})
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
+                      <span className="font-mono-tabular font-bold text-slate-800 dark:text-slate-200">
+                        {formatCurrencyAmount(bk.financials.subtotalAmount, bk.financials.currency)}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono-tabular">
+                        عمولة: {formatCurrencyAmount(bk.financials.commissionAmount, bk.financials.currency)}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span>{COLLECTED_BY_LABELS[bk.financials.collectedBy]}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{SETTLEMENT_STATUS_LABELS[bk.financials.settlementStatus]}</span>
+                    </div>
+
+                    <MusafirPassengerTransferCard
+                      booking={bk}
+                      fallbackBanks={providers.find((p) => p.id === bk.providerId)?.banks}
+                      currentUser={{
+                        uid: currentUser.uid,
+                        fullName: currentUser.fullName,
+                      }}
+                      onSubmitted={() => {
+                        void refreshAll();
+                      }}
+                      onNotify={notifyStatus}
+                      onExpired={() => {
+                        void refreshAll();
+                      }}
+                    />
+
+                    {!isCloudSynced && bk.status !== 'cancelled_payment_timeout' && (
+                      <div
+                        className={`mt-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] leading-relaxed ${
+                          isSyncConflict || isSyncFailed
+                            ? 'border-rose-200 dark:border-rose-900 bg-rose-50/70 dark:bg-rose-950/35 text-rose-800 dark:text-rose-200'
+                            : 'border-amber-200 dark:border-amber-900 bg-amber-50/70 dark:bg-amber-950/35 text-amber-900 dark:text-amber-200'
+                        }`}
+                      >
+                        <span className="font-bold">محفوظ محلياً (IndexedDB) — لم يصل للمكتب بعد. </span>
+                        {syncErrorText && <span>{syncErrorText}</span>}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {!isCloudSynced && bk.status !== 'cancelled' && bk.status !== 'cancelled_payment_timeout' && (
                       <button
                         type="button"
+                        disabled={isRetryingThis}
                         onClick={() => {
-                          void handleCancelBooking(bk.id);
+                          void handleRetryBookingSync(bk.id);
                         }}
-                        className="min-h-[40px] px-3 rounded-xl border border-rose-200 dark:border-rose-900 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                        className="min-h-[40px] px-3 rounded-xl bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 dark:bg-teal-600 dark:disabled:bg-slate-800 text-white disabled:text-slate-500 text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        <span>{bk.kind === 'full_vehicle' ? 'إلغاء وفك القفل' : 'إلغاء وتحرير'}</span>
+                        {isRetryingThis ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <RefreshCw className="w-3.5 h-3.5" />
+                        )}
+                        <span>{isRetryingThis ? 'جارٍ الإرسال...' : 'إعادة إرسال للمكتب الآن'}</span>
                       </button>
-                    </>
-                  )}
+                    )}
+
+                    {bk.status !== 'cancelled' && bk.status !== 'cancelled_payment_timeout' && (
+                      <>
+                        {isSystemOwner && (
+                          <select
+                            aria-label={`تحديث حالة التسوية للحجز ${bk.referenceCode}`}
+                            value={bk.financials.settlementStatus}
+                            onChange={(e) => {
+                              void handleSettlementChange(bk.id, e.target.value as SettlementStatus);
+                            }}
+                            className="min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2.5 text-xs font-semibold text-slate-800 dark:text-slate-200"
+                          >
+                            {(Object.keys(SETTLEMENT_STATUS_LABELS) as SettlementStatus[]).map((st) => (
+                              <option key={st} value={st}>
+                                {SETTLEMENT_STATUS_LABELS[st]}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void handleCancelBooking(bk.id);
+                          }}
+                          className="min-h-[40px] px-3 rounded-xl border border-rose-200 dark:border-rose-900 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>{bk.kind === 'full_vehicle' ? 'إلغاء وفك القفل' : 'إلغاء وتحرير'}</span>
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
-      ) : (
+      ) : isSystemOwner ? (
         <MusafirAuditPanel
           outboxItems={outboxItems}
           auditLogs={auditLogs}
+          providers={providers}
           syncing={syncing}
           isOnline={isOnline}
           lastSyncSummary={lastSyncSummary}
@@ -1257,7 +1597,7 @@ export default function MusafirScreen({
             void handleSyncNow();
           }}
         />
-      )}
+      ) : null}
 
       {/* Customer Inquiry Modal (Pre-Booking Inquiry Only) */}
       {activeInquiryTrip && (
@@ -1267,10 +1607,16 @@ export default function MusafirScreen({
           threads={inquiryThreads}
           messages={inquiryMessages}
           isOnline={isOnline}
-          onClose={() => setActiveInquiryTripId(null)}
-          onProceedToBooking={(t, threadId) => {
+          onClose={() => {
             setActiveInquiryTripId(null);
+            setActiveInquiryTripSnapshot(null);
+          }}
+          onProceedToBooking={(t, threadId, requiredDocType) => {
+            setActiveInquiryTripId(null);
+            setActiveInquiryTripSnapshot(null);
             setActiveBookingInquiryThreadId(threadId);
+            setActiveBookingRequiredDocType(requiredDocType);
+            setActiveBookingTripSnapshot(t);
             setActiveBookingTripId(t.id);
           }}
           onRefresh={refreshAll}
@@ -1284,12 +1630,30 @@ export default function MusafirScreen({
           trip={activeBookingTrip}
           currentUser={currentUser}
           inquiryThreadId={activeBookingInquiryThreadId ?? undefined}
+          requiredDocumentType={activeBookingRequiredDocType}
           onClose={() => {
             setActiveBookingTripId(null);
+            setActiveBookingTripSnapshot(null);
             setActiveBookingInquiryThreadId(null);
+            setActiveBookingRequiredDocType(undefined);
           }}
           onBooked={async (_updatedTrip, booking) => {
-            notifyStatus(`تم تسجيل الحجز بنجاح برقم المرجع ${booking.referenceCode}.`);
+            if (booking.syncState === 'synced') {
+              notifyStatus(
+                `حُفظ الحجز ${booking.referenceCode} محلياً وأُرسل سحابياً إلى المكتب بنجاح.`,
+                'info',
+              );
+            } else if (booking.syncState === 'conflict') {
+              notifyStatus(
+                `حُفظ الحجز ${booking.referenceCode} محلياً فقط مع تعارض في الإرسال للمكتب: ${booking.lastSyncError || 'راجع حالة المزامنة.'}`,
+                'error',
+              );
+            } else {
+              notifyStatus(
+                `حُفظ الحجز ${booking.referenceCode} محلياً (IndexedDB) وبانتظار وصوله للمكتب: ${booking.lastSyncError || 'في طابور Outbox.'}`,
+                'warning',
+              );
+            }
             await refreshAll();
           }}
           onTripRefreshed={refreshAll}

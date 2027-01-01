@@ -41,6 +41,8 @@ interface MusafirProviderInquiriesViewProps {
   threads: MusafirInquiryThread[];
   messages: MusafirInquiryMessage[];
   actor: MusafirActor;
+  initialThreadId?: string;
+  initialThreadNonce?: number;
   onRefresh: () => Promise<void> | void;
   onNotify: (msg: string, tone?: 'info' | 'error' | 'warning') => void;
 }
@@ -57,6 +59,8 @@ export function MusafirProviderInquiriesView({
   threads,
   messages,
   actor,
+  initialThreadId,
+  initialThreadNonce,
   onRefresh,
   onNotify,
 }: MusafirProviderInquiriesViewProps) {
@@ -74,7 +78,13 @@ export function MusafirProviderInquiriesView({
     [threads, provider, providerTripIds],
   );
 
-  const [selectedThreadId, setSelectedThreadId] = useState<string>('');
+  const [selectedThreadId, setSelectedThreadId] = useState<string>(initialThreadId || '');
+
+  useEffect(() => {
+    if (initialThreadId) {
+      setSelectedThreadId(initialThreadId);
+    }
+  }, [initialThreadId, initialThreadNonce]);
   const [replyText, setReplyText] = useState('');
   const [sending, setSending] = useState(false);
   const [retryingId, setRetryingId] = useState<string | null>(null);
@@ -144,6 +154,7 @@ export function MusafirProviderInquiriesView({
     setPendingSubmitKey(stableMessageId);
     setSending(true);
     try {
+      const matchedTrip = trips.find((t) => t.id === activeThread.tripId);
       const res = await sendMusafirInquiryMessage(
         {
           tripId: activeThread.tripId,
@@ -156,6 +167,7 @@ export function MusafirProviderInquiriesView({
           customerName: activeThread.customerName,
           requiredDocumentType: replyRequiredDocType,
           text: replyText,
+          tripSnapshot: matchedTrip,
         },
         actor,
       );
@@ -179,6 +191,13 @@ export function MusafirProviderInquiriesView({
         );
       }
       await onRefresh();
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message
+          ? `تعذّر إرسال الرد: ${err.message}`
+          : 'حدث خطأ غير متوقع أثناء إرسال الرد. يرجى المحاولة مجدداً.';
+      setActionError(msg);
+      onNotify(msg, 'error');
     } finally {
       setSending(false);
     }

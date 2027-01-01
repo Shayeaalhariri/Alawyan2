@@ -13,6 +13,7 @@ import type {
   MusafirAtomicBookingInput,
   MusafirAtomicBookingResult,
   MusafirAuditLogEntry,
+  MusafirBankAccount,
   MusafirBooking,
   MusafirCreateProviderInput,
   MusafirCreateTripInput,
@@ -46,6 +47,7 @@ import {
 } from '../utils/musafirFinance';
 import {
   buildDeterministicInquiryThreadId,
+  buildInquiryNotificationMeta,
   containsDisallowedImageDataInInquiry,
   maskInquiryContactPhone,
   resolveEffectiveRequiredDocumentType,
@@ -56,6 +58,10 @@ import {
   buildBookingReversalLedgerEntries,
   doesLedgerEntryBelongToProvider,
 } from '../utils/musafirLedger';
+import {
+  buildMusafirLifecycleNotificationMeta,
+  emitMusafirLifecycleNotification,
+} from '../utils/musafirNotifications';
 import {
   checkIsolatedProviderSessionOwnership,
   deleteMusafirTripFromCloud,
@@ -70,8 +76,10 @@ import {
   resolveProviderLinkStatus,
   resolveVerifiedMusafirAdminSession,
   setMusafirTripPublishedInCloud,
+  syncBookingPaymentLifecycleToCloud,
   syncMusafirInquiryMessageToCloud,
   syncMusafirLedgerEntryToCloud,
+  syncPassengerTransferToCloud,
   tryMusafirPhoneToAuthEmail,
   updateMusafirTripInCloud,
   validateInitialProviderPassword,
@@ -279,7 +287,9 @@ export function buildManifestFromTripAndBookings(
   trip: MusafirTrip,
   tripBookings: MusafirBooking[],
 ): MusafirManifest {
-  const activeBookings = tripBookings.filter((b) => b.status !== 'cancelled');
+  const activeBookings = tripBookings.filter(
+    (b) => b.status !== 'cancelled' && b.status !== 'rejected' && b.status !== 'cancelled_payment_timeout',
+  );
   const occupiedSeats = trip.seats.filter((s) => s.status !== 'available').length;
   const availableSeats = Math.max(0, trip.totalSeats - occupiedSeats);
 
@@ -473,6 +483,29 @@ function applyAtomicBookingTransition(
   const isNegotiation =
     (input.kind === 'seat' && trip.bookingModel === 'seat_negotiable') ||
     (input.kind === 'full_vehicle' && trip.bookingModel === 'full_vehicle_negotiable');
+
+  const normalizedPhone =
+    input.kind === 'parcel' ? '' : normalizeMusafirPhone(input.passenger?.phone || '');
+
+  if (input.kind !== 'parcel' && normalizedPhone) {
+    const duplicate = existingTripBookings.find((b) => {
+      if (b.tripId !== trip.id) return false;
+      if (b.kind === 'parcel') return false;
+      if (b.status === 'cancelled' || b.status === 'rejected' || b.status === 'cancelled_payment_timeout') return false;
+      const existingNorm = b.normalizedPhone || normalizeMusafirPhone(b.passenger?.phone || '');
+      return Boolean(existingNorm) && existingNorm === normalizedPhone;
+    });
+    if (duplicate) {
+      return {
+        result: {
+          ok: false,
+          code: 'DUPLICATE_PHONE_BOOKING',
+          existingBookingRef: duplicate.referenceCode,
+          message: `DUPLICATE_PHONE_BOOKING: يوجد حجز نشط بالفعل بنفس رقم الهاتف على هذه الرحلة (مرجع الحجز السابق: ${duplicate.referenceCode}). لإضافة أو تعديل المقاعد يُرجى مراجعة المكتب لتحديث الحجز القائم.`,
+        },
+      };
+    }
+  }
 
   let assignedSeatNumbers: string[] = [];
   let subtotalAmount = 0;
@@ -693,7 +726,7 @@ function applyAtomicBookingTransition(
     vehicleLabel: trip.vehicleModelLabel,
     createdAt: nowIso,
     syncState: 'pending_sync',
-    providerOwnerUid: trip.provider.ownerUid,
+    providerOwnerUid: (trip.providerOwnerUid || trip.provider?.ownerUid || '').trim(),
     documents: sanitizedDocuments,
     paymentMode: input.paymentMode,
     paymentMethod: input.paymentMethod,
@@ -703,6 +736,7 @@ function applyAtomicBookingTransition(
     paymentDueDate: input.paymentDueDate?.trim() || undefined,
     inquiryThreadId: input.inquiryThreadId?.trim() || undefined,
     requiredDocumentType: effectiveRequiredDoc !== 'none' ? effectiveRequiredDoc : undefined,
+    normalizedPhone: normalizedPhone || undefined,
   };
 
   const manifest = buildManifestFromTripAndBookings(nextTrip, [...existingTripBookings, booking]);
@@ -750,6 +784,8 @@ function applyAtomicBookingTransition(
     bookingKind: input.kind,
     payload: {
       referenceCode: booking.referenceCode,
+      providerId: booking.providerId,
+      providerOwnerUid: booking.providerOwnerUid || '',
       kind: booking.kind,
       customerType: booking.customerType,
       seatNumbers: assignedSeatNumbers,
@@ -761,6 +797,8 @@ function applyAtomicBookingTransition(
       bookedByLabel: booking.bookedByLabel,
       documents: sanitizedDocuments ?? null,
       inquiryThreadId: booking.inquiryThreadId ?? null,
+      requiredDocumentType: booking.requiredDocumentType ?? null,
+      normalizedPhone: booking.normalizedPhone ?? null,
     },
     status: 'pending',
     attempts: 0,
@@ -847,6 +885,67 @@ export async function getMusafirBookings(): Promise<MusafirBooking[]> {
   const tx = db.transaction(STORE_BOOKINGS, 'readonly');
   const all = (await idbReqToPromise(tx.objectStore(STORE_BOOKINGS).getAll())) as MusafirBooking[];
   return all.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+
+/**
+ * Persists cloud-fetched musafirBookings into local IndexedDB without overwriting
+ * records that have unsynced local edits (local_only / pending_sync / conflict).
+ */
+export async function upsertCloudMusafirBookings(cloudBookings: MusafirBooking[]): Promise<number> {
+  if (cloudBookings.length === 0) return 0;
+  const db = await openMusafirDb();
+  let written = 0;
+
+  if (!db) {
+    ensureMemorySeeded();
+    for (const cb of cloudBookings) {
+      const existing = memoryFallback.bookings.get(cb.id);
+      if (existing && existing.syncState !== 'synced') {
+        continue;
+      }
+      memoryFallback.bookings.set(cb.id, clone({ ...cb, syncState: 'synced' }));
+      written += 1;
+    }
+    return written;
+  }
+
+  const existingTx = db.transaction(STORE_BOOKINGS, 'readonly');
+  const existingList = (await idbReqToPromise(
+    existingTx.objectStore(STORE_BOOKINGS).getAll(),
+  )) as MusafirBooking[];
+  const existingById = new Map(existingList.map((b) => [b.id, b]));
+
+  const toWrite: MusafirBooking[] = [];
+  for (const cb of cloudBookings) {
+    const existing = existingById.get(cb.id);
+    if (existing && existing.syncState !== 'synced') {
+      continue;
+    }
+    toWrite.push({
+      ...existing,
+      ...cb,
+      routeSummary: cb.routeSummary || existing?.routeSummary || cb.tripId,
+      departureDate: cb.departureDate || existing?.departureDate || '',
+      departureTime: cb.departureTime || existing?.departureTime || '',
+      vehicleLabel: cb.vehicleLabel || existing?.vehicleLabel || '',
+      syncState: 'synced',
+      lastSyncError: undefined,
+    });
+  }
+
+  if (toWrite.length === 0) return 0;
+
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE_BOOKINGS, 'readwrite');
+    const store = tx.objectStore(STORE_BOOKINGS);
+    for (const rec of toWrite) {
+      store.put(rec);
+    }
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('Cloud bookings cache write failed'));
+  });
+
+  return toWrite.length;
 }
 
 export async function getMusafirManifest(tripId: string): Promise<MusafirManifest | null> {
@@ -1000,13 +1099,64 @@ export async function markTripSyncState(
   });
 }
 
+/**
+ * Safely caches fetched cloud trips into the unified local trip store (IndexedDB / memory)
+ * without overwriting a newer local optimistic version (e.g., pending offline seat locks).
+ */
+export async function cacheCloudMusafirTrips(cloudTrips: MusafirTrip[]): Promise<void> {
+  if (!cloudTrips.length) return;
+  const db = await openMusafirDb();
+  if (!db) {
+    for (const incoming of cloudTrips) {
+      if (!incoming?.id || isSeedMusafirTripId(incoming.id) || incoming.dataSource === 'sandbox') {
+        continue;
+      }
+      const existing = memoryFallback.trips.get(incoming.id);
+      if (existing && (existing.version ?? 1) > (incoming.version ?? 1)) {
+        continue;
+      }
+      memoryFallback.trips.set(incoming.id, clone(incoming));
+    }
+    return;
+  }
+
+  await new Promise<void>((resolve) => {
+    const tx = db.transaction(STORE_TRIPS, 'readwrite');
+    const store = tx.objectStore(STORE_TRIPS);
+    for (const incoming of cloudTrips) {
+      if (!incoming?.id || isSeedMusafirTripId(incoming.id) || incoming.dataSource === 'sandbox') {
+        continue;
+      }
+      const req = store.get(incoming.id);
+      req.onsuccess = () => {
+        const existing = req.result as MusafirTrip | undefined;
+        if (existing && (existing.version ?? 1) > (incoming.version ?? 1)) {
+          return;
+        }
+        store.put(clone(incoming));
+      };
+    }
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => resolve();
+  });
+}
+
 export async function bookMusafirAtomic(
   input: MusafirAtomicBookingInput,
 ): Promise<MusafirAtomicBookingResult> {
+  const validSnapshot =
+    input.tripSnapshot && input.tripSnapshot.id === input.tripId
+      ? clone(input.tripSnapshot)
+      : undefined;
+
   const db = await openMusafirDb();
   if (!db) {
     ensureMemorySeeded();
-    const trip = memoryFallback.trips.get(input.tripId);
+    let trip = memoryFallback.trips.get(input.tripId);
+    if (!trip && validSnapshot) {
+      trip = validSnapshot;
+      memoryFallback.trips.set(trip.id, clone(trip));
+    }
     if (!trip) {
       return { ok: false, code: 'TRIP_NOT_FOUND', message: 'الرحلة غير موجودة محلياً.' };
     }
@@ -1049,6 +1199,16 @@ export async function bookMusafirAtomic(
         }
       }
     }
+    if (bundle.result.ok) {
+      void emitMusafirLifecycleNotification(
+        buildMusafirLifecycleNotificationMeta({
+          event: 'new_booking',
+          booking: bundle.result.booking,
+          senderUid: input.bookedByUserId,
+          senderName: input.bookedByLabel,
+        }),
+      );
+    }
     return bundle.result;
   }
 
@@ -1085,10 +1245,14 @@ export async function bookMusafirAtomic(
     };
 
     tripReq.onsuccess = () => {
-      const trip = tripReq.result as MusafirTrip | undefined;
+      const existingTrip = tripReq.result as MusafirTrip | undefined;
+      const trip = existingTrip ?? validSnapshot;
       if (!trip) {
         settledResult = { ok: false, code: 'TRIP_NOT_FOUND', message: 'الرحلة غير موجودة.' };
         return;
+      }
+      if (!existingTrip && validSnapshot) {
+        tripsStore.put(validSnapshot);
       }
 
       const idx = bookingsStore.index('tripId');
@@ -1135,7 +1299,19 @@ export async function bookMusafirAtomic(
       };
     };
 
-    tx.oncomplete = () => resolve(settledResult);
+    tx.oncomplete = () => {
+      if (settledResult.ok) {
+        void emitMusafirLifecycleNotification(
+          buildMusafirLifecycleNotificationMeta({
+            event: 'new_booking',
+            booking: settledResult.booking,
+            senderUid: input.bookedByUserId,
+            senderName: input.bookedByLabel,
+          }),
+        );
+      }
+      resolve(settledResult);
+    };
     tx.onerror = () =>
       resolve({
         ok: false,
@@ -1196,7 +1372,12 @@ export async function cancelMusafirBooking(
     };
     const updatedTrip = clone(trip);
     const activeParcels = tripBookings.filter(
-      (b) => b.id !== booking.id && b.kind === 'parcel' && b.status !== 'cancelled',
+      (b) =>
+        b.id !== booking.id &&
+        b.kind === 'parcel' &&
+        b.status !== 'cancelled' &&
+        b.status !== 'rejected' &&
+        b.status !== 'cancelled_payment_timeout',
     ).length;
 
     let restoredSeatsCount = 0;
@@ -2788,6 +2969,10 @@ export async function createMusafirTrip(
     totalSeats: Math.floor(input.totalSeats),
     seats: buildGeneratedSeats(Math.floor(input.totalSeats), prefix),
     parcelCount: 0,
+    paymentDeadlineMinutes:
+      typeof input.paymentDeadlineMinutes === 'number' && Number.isFinite(input.paymentDeadlineMinutes)
+        ? Math.max(5, Math.min(10080, Math.round(input.paymentDeadlineMinutes)))
+        : undefined,
     notes: input.notes?.trim() || undefined,
     tripScope: input.tripScope ?? 'domestic',
     publicationStatus: requestedPubStatus,
@@ -3570,6 +3755,10 @@ export async function updateMusafirTrip(
     commissionMode: nextCommissionMode,
     commissionValue: roundedCommissionVal,
     commissionCurrency: nextCurrency,
+    paymentDeadlineMinutes:
+      typeof input.paymentDeadlineMinutes === 'number' && Number.isFinite(input.paymentDeadlineMinutes)
+        ? Math.max(5, Math.min(10080, Math.round(input.paymentDeadlineMinutes)))
+        : existing.paymentDeadlineMinutes,
     notes: input.notes !== undefined ? input.notes.trim() || undefined : existing.notes,
     updatedAt: nowIso,
     version: (existing.version ?? 1) + 1,
@@ -3939,7 +4128,11 @@ export async function deleteOrArchiveMusafirTrip(
   }
 
   const activeBookings = allBookings.filter(
-    (b) => b.tripId === existing.id && b.status !== 'cancelled' && b.status !== 'rejected',
+    (b) =>
+      b.tripId === existing.id &&
+      b.status !== 'cancelled' &&
+      b.status !== 'rejected' &&
+      b.status !== 'cancelled_payment_timeout',
   );
   const hasOccupiedSeat = existing.seats.some((s) => s.status !== 'available');
 
@@ -4125,226 +4318,501 @@ export async function deleteOrArchiveMusafirTrip(
   };
 }
 
+export interface AcceptBookingResult {
+  ok: boolean;
+  message: string;
+  booking?: MusafirBooking;
+  code?:
+    | 'ALREADY_CONFIRMED'
+    | 'OWNER_UID_MISMATCH'
+    | 'SETTLEMENT_LOCKED'
+    | 'INVALID_STATUS'
+    | 'PERMISSION_DENIED'
+    | 'UNKNOWN_ERROR';
+  alreadyConfirmed?: boolean;
+  awaitingPayment?: boolean;
+  missingDocWarning?: string;
+  cloudSynced?: boolean;
+  cloudError?: string;
+}
+
+function getMissingRequiredDocWarning(booking: MusafirBooking, trip: MusafirTrip): string | undefined {
+  const req = booking.requiredDocumentType ?? trip.requiredDocumentType ?? 'none';
+  if (req === 'none' || booking.kind === 'parcel') return undefined;
+  const needId = req === 'id_card' || req === 'both';
+  const needPassport = req === 'passport' || req === 'both';
+  const hasId = Boolean(booking.documents?.id_card?.fileKey || booking.documents?.id_card?.status === 'uploaded');
+  const hasPassport = Boolean(booking.documents?.passport?.fileKey || booking.documents?.passport?.status === 'uploaded');
+  const missing: string[] = [];
+  if (needId && !hasId) missing.push('البطاقة: ناقصة');
+  if (needPassport && !hasPassport) missing.push('الجواز: ناقص');
+  if (missing.length === 0) return undefined;
+  return `تنبيه مستندات: (${missing.join(' · ')}) — يُرجى التحقق من هوية المسافر عند الصعود.`;
+}
+
 export async function acceptMusafirBooking(
   bookingId: string,
   actor: MusafirActor,
-  options?: { lockFullCharter?: boolean },
-): Promise<{ ok: boolean; message: string; booking?: MusafirBooking }> {
-  const db = await openMusafirDb();
-  const applyAccept = (
-    booking: MusafirBooking,
-    trip: MusafirTrip,
-    tripBookings: MusafirBooking[],
-    existingBookingLedger: MusafirLedgerEntry[],
-  ) => {
-    if (!canManageProviderBooking(booking, actor, trip)) {
-      return { error: 'غير مصرّح لك بقبول طلبات مزوّد آخر (عزل الحسابات).' };
-    }
-    if (
-      isRealFirebaseProviderMode(trip.provider.authLinkMode) &&
-      (!trip.provider.isActive || resolveProviderLinkStatus(trip.provider) === 'pending_link')
-    ) {
-      return {
-        error:
-          'الحساب موقوف أو بانتظار الربط (pending_link) — لا يمكن تأكيد أو قبول طلبات جديدة قبل اكتمال الربط والتفعيل.',
+  options?: {
+    lockFullCharter?: boolean;
+    skipAutoSync?: boolean;
+    paymentDeadlineMinutes?: number;
+    mode?: 'awaiting_payment' | 'confirmed';
+  },
+): Promise<AcceptBookingResult> {
+  try {
+    const db = await openMusafirDb();
+    const applyAccept = (
+      booking: MusafirBooking,
+      trip: MusafirTrip,
+      tripBookings: MusafirBooking[],
+      existingBookingLedger: MusafirLedgerEntry[],
+    ) => {
+      if (!canManageProviderBooking(booking, actor, trip)) {
+        return {
+          errorCode: 'OWNER_UID_MISMATCH' as const,
+          error:
+            'OWNER_UID_MISMATCH: غير مصرّح لك بقبول طلبات مزوّد آخر (عدم تطابق معرّف المالك providerOwnerUid).',
+        };
+      }
+      if (
+        isRealFirebaseProviderMode(trip.provider.authLinkMode) &&
+        (!trip.provider.isActive || resolveProviderLinkStatus(trip.provider) === 'pending_link')
+      ) {
+        return {
+          errorCode: 'OWNER_UID_MISMATCH' as const,
+          error:
+            'OWNER_UID_MISMATCH: الحساب موقوف أو بانتظار الربط (pending_link) — لا يمكن تأكيد أو قبول طلبات جديدة قبل اكتمال الربط والتفعيل.',
+        };
+      }
+      if (booking.financials.settlementStatus === 'settled') {
+        return {
+          errorCode: 'SETTLEMENT_LOCKED' as const,
+          error: 'SETTLEMENT_LOCKED: لا يمكن تعديل أو إعادة قبول طلب تمت تسويته مالياً.',
+        };
+      }
+      if (
+        booking.status === 'cancelled' ||
+        booking.status === 'rejected' ||
+        booking.status === 'cancelled_payment_timeout'
+      ) {
+        return {
+          errorCode: 'INVALID_STATUS' as const,
+          error: 'INVALID_STATUS: لا يمكن قبول طلب ملغي أو مرفوض أو منتهي المهلة.',
+        };
+      }
+
+      const missingDocWarning = getMissingRequiredDocWarning(booking, trip);
+      if (booking.status === 'confirmed') {
+        return {
+          alreadyConfirmed: true as const,
+          booking,
+          missingDocWarning,
+          message: missingDocWarning
+            ? `هذا الطلب مؤكد بالفعل (${booking.referenceCode}). ${missingDocWarning}`
+            : `هذا الطلب مؤكد بالفعل (${booking.referenceCode}) ولا يحتاج إعادة قبول.`,
+        };
+      }
+
+      const targetStatus: MusafirBooking['status'] =
+        options?.mode === 'confirmed' ? 'confirmed' : 'awaiting_payment';
+      if (booking.status === 'awaiting_payment' && targetStatus === 'awaiting_payment') {
+        return {
+          alreadyConfirmed: true as const,
+          booking,
+          missingDocWarning,
+          message: `تم قبول هذا الطلب مبدئياً بالفعل (${booking.referenceCode}) وبانتظار التحويل المالي من الراكب.`,
+        };
+      }
+
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const rawDeadline =
+        options?.paymentDeadlineMinutes ??
+        trip.paymentDeadlineMinutes ??
+        trip.provider.defaultPaymentDeadlineMinutes ??
+        60;
+      const deadlineMinutes = Math.max(5, Math.min(10080, Math.round(Number(rawDeadline) || 60)));
+      const deadlineAtIso = new Date(nowMs + deadlineMinutes * 60_000).toISOString();
+      const activeBanksSnapshot: MusafirBankAccount[] = Array.isArray(trip.provider.banks)
+        ? trip.provider.banks.filter((b) => b.isActive && b.bankName.trim() && b.accountNumber.trim())
+        : [];
+
+      const updatedTrip = clone(trip);
+      let action: MusafirAuditLogEntry['action'] = 'booking_accepted';
+      const shouldLockCharter =
+        booking.kind === 'full_vehicle' && options?.lockFullCharter !== false;
+
+      if (shouldLockCharter) {
+        updatedTrip.fullCharterBookingId = booking.id;
+        updatedTrip.seats = updatedTrip.seats.map((s) => ({
+          ...s,
+          status: 'charter_locked',
+          reservedByBookingId: booking.id,
+          holdExpiresAt: targetStatus === 'awaiting_payment' ? deadlineAtIso : undefined,
+          channel: booking.channel,
+        }));
+        action = 'full_charter_locked';
+      } else if (booking.kind === 'seat') {
+        updatedTrip.seats = updatedTrip.seats.map((s) =>
+          booking.seatNumbers.includes(s.seatNumber) || s.reservedByBookingId === booking.id
+            ? {
+                ...s,
+                status: targetStatus === 'awaiting_payment' ? 'held' : 'booked',
+                reservedByBookingId: booking.id,
+                holdExpiresAt: targetStatus === 'awaiting_payment' ? deadlineAtIso : undefined,
+              }
+            : s,
+        );
+      }
+
+      updatedTrip.version = (trip.version ?? 1) + 1;
+      updatedTrip.updatedAt = nowIso;
+
+      const resolvedProviderOwnerUid =
+        trip.providerOwnerUid?.trim() ||
+        trip.provider.ownerUid?.trim() ||
+        booking.providerOwnerUid?.trim() ||
+        '';
+      const resolvedProviderId =
+        booking.providerId?.trim() ||
+        trip.providerId?.trim() ||
+        trip.provider.id?.trim() ||
+        '';
+      const normalizedPhone = booking.passenger?.phone
+        ? normalizeMusafirPhone(booking.passenger.phone)
+        : '';
+
+      const updatedBooking: MusafirBooking = {
+        ...booking,
+        status: targetStatus,
+        paymentStatus: targetStatus === 'confirmed' ? 'confirmed' : 'awaiting_payment',
+        paymentDeadlineMinutes: targetStatus === 'awaiting_payment' ? deadlineMinutes : booking.paymentDeadlineMinutes,
+        paymentDeadlineAt: targetStatus === 'awaiting_payment' ? deadlineAtIso : booking.paymentDeadlineAt,
+        banksSnapshot: targetStatus === 'awaiting_payment' ? activeBanksSnapshot : booking.banksSnapshot,
+        paymentConfirmedAt: targetStatus === 'confirmed' ? nowIso : booking.paymentConfirmedAt,
+        paymentConfirmedBy: targetStatus === 'confirmed' ? actor.uid : booking.paymentConfirmedBy,
+        syncState: 'pending_sync',
+        providerId: resolvedProviderId,
+        providerOwnerUid: resolvedProviderOwnerUid,
       };
-    }
-    if (booking.status === 'cancelled' || booking.status === 'rejected') {
-      return { error: 'لا يمكن قبول طلب ملغي أو مرفوض.' };
-    }
 
-    const nowIso = new Date().toISOString();
-    const updatedTrip = clone(trip);
-    let action: MusafirAuditLogEntry['action'] = 'booking_accepted';
-    const shouldLockCharter =
-      booking.kind === 'full_vehicle' && options?.lockFullCharter !== false;
+      const nextBookings = tripBookings.map((b) => (b.id === booking.id ? updatedBooking : b));
+      const manifest = buildManifestFromTripAndBookings(updatedTrip, nextBookings);
 
-    if (shouldLockCharter) {
-      updatedTrip.fullCharterBookingId = booking.id;
-      updatedTrip.seats = updatedTrip.seats.map((s) => ({
-        ...s,
-        status: 'charter_locked',
-        reservedByBookingId: booking.id,
+      const auditEntry: MusafirAuditLogEntry = {
+        id: generateId('aud'),
+        tripId: trip.id,
+        bookingId: booking.id,
+        action,
+        actorId: actor.uid,
+        actorLabel: actor.label,
+        summary:
+          targetStatus === 'awaiting_payment'
+            ? `قبول مبدئي للطلب (${booking.referenceCode}) بانتظار التحويل المالي لمدة ${deadlineMinutes} دقيقة${missingDocWarning ? ' [تنبيه: مستند الهوية ناقص]' : ''}`
+            : shouldLockCharter
+            ? `قبول الاستئجار الكامل وإغلاق جميع المقاعد (${trip.totalSeats}/${trip.totalSeats}) — ${booking.referenceCode}`
+            : `قبول وتأكيد الطلب (${booking.referenceCode})${missingDocWarning ? ' [تنبيه: مستند الهوية ناقص]' : ''}`,
+        metadata: {
+          seatNumbers: booking.seatNumbers,
+          seatsTotal: trip.totalSeats,
+          preservedParcelsCount: updatedTrip.parcelCount,
+        },
+        createdAt: nowIso,
+      };
+
+      const outboxItem: MusafirOutboxItem = {
+        opId: generateId('op'),
+        idempotencyKey: `${booking.id}:accept:${updatedTrip.version}`,
+        type: 'create_booking',
+        tripId: trip.id,
+        bookingId: booking.id,
+        expectedTripVersion: trip.version,
         channel: booking.channel,
-      }));
-      action = 'full_charter_locked';
-    } else if (booking.kind === 'seat') {
-      updatedTrip.seats = updatedTrip.seats.map((s) =>
-        booking.seatNumbers.includes(s.seatNumber) || s.reservedByBookingId === booking.id
-          ? { ...s, status: 'booked', reservedByBookingId: booking.id, holdExpiresAt: undefined }
-          : s,
+        seatNumbers: booking.seatNumbers,
+        bookingKind: booking.kind,
+        payload: {
+          providerId: resolvedProviderId,
+          providerOwnerUid: resolvedProviderOwnerUid,
+          referenceCode: booking.referenceCode,
+          kind: booking.kind,
+          customerType: booking.customerType,
+          seatNumbers: booking.seatNumbers,
+          passenger: booking.passenger ?? null,
+          shipment: booking.shipment ?? null,
+          financials: {
+            ...booking.financials,
+            settlementStatus: 'unsettled',
+          },
+          status: updatedBooking.status,
+          paymentStatus: updatedBooking.paymentStatus ?? 'awaiting_payment',
+          paymentDeadlineMinutes: updatedBooking.paymentDeadlineMinutes ?? null,
+          paymentDeadlineAt: updatedBooking.paymentDeadlineAt ?? null,
+          banksSnapshot: updatedBooking.banksSnapshot ?? null,
+          bookedByUserId: booking.bookedByUserId,
+          bookedByLabel: booking.bookedByLabel,
+          normalizedPhone: normalizedPhone || null,
+          documents: booking.documents ?? null,
+          inquiryThreadId: booking.inquiryThreadId ?? null,
+          requiredDocumentType: booking.requiredDocumentType ?? trip.requiredDocumentType ?? null,
+        },
+        status: 'pending',
+        attempts: 0,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      // Do NOT post financial ledger charges until payment transfer is confirmed!
+      const existingKeys = new Set(existingBookingLedger.map((e) => e.idempotencyKey));
+      const newLedgerEntries =
+        targetStatus === 'confirmed'
+          ? buildBookingConfirmationLedgerEntries(
+              updatedBooking,
+              updatedTrip,
+              { uid: actor.uid, label: actor.label },
+              nowIso,
+            ).filter((le) => !existingKeys.has(le.idempotencyKey))
+          : [];
+      const ledgerOutboxItems = newLedgerEntries.map(buildLedgerOutboxItem);
+
+      return {
+        updatedTrip,
+        updatedBooking,
+        manifest,
+        auditEntry,
+        outboxItem,
+        newLedgerEntries,
+        ledgerOutboxItems,
+        missingDocWarning,
+      };
+    };
+
+    let localResult: AcceptBookingResult;
+    if (!db) {
+      ensureMemorySeeded();
+      const booking = memoryFallback.bookings.get(bookingId);
+      if (!booking) return { ok: false, code: 'INVALID_STATUS', message: 'الطلب غير موجود محلياً.' };
+      const trip = memoryFallback.trips.get(booking.tripId);
+      if (!trip) return { ok: false, code: 'INVALID_STATUS', message: 'الرحلة المرتبطة بهذا الطلب غير موجودة محلياً.' };
+      const tripBookings = Array.from(memoryFallback.bookings.values()).filter((b) => b.tripId === trip.id);
+      const existingLedger = Array.from(memoryFallback.ledgerEntries.values()).filter(
+        (e) => e.bookingId === booking.id,
+      );
+      const res = applyAccept(booking, trip, tripBookings, existingLedger);
+      if ('error' in res) {
+        return { ok: false, code: res.errorCode, message: res.error ?? 'تعذّر قبول الطلب.' };
+      }
+      if ('alreadyConfirmed' in res) {
+        return {
+          ok: true,
+          alreadyConfirmed: true,
+          code: 'ALREADY_CONFIRMED',
+          booking: res.booking,
+          missingDocWarning: res.missingDocWarning,
+          message: res.message ?? 'هذا الطلب مؤكد بالفعل ولا يحتاج إعادة قبول.',
+        };
+      }
+      memoryFallback.trips.set(res.updatedTrip.id, clone(res.updatedTrip));
+      memoryFallback.bookings.set(res.updatedBooking.id, clone(res.updatedBooking));
+      memoryFallback.manifests.set(res.manifest.tripId, clone(res.manifest));
+      memoryFallback.auditLogs.set(res.auditEntry.id, clone(res.auditEntry));
+      memoryFallback.outbox.set(res.outboxItem.opId, clone(res.outboxItem));
+      for (const le of res.newLedgerEntries) {
+        memoryFallback.ledgerEntries.set(le.id, clone(le));
+      }
+      for (const lo of res.ledgerOutboxItems) {
+        memoryFallback.outbox.set(lo.opId, clone(lo));
+      }
+      localResult = {
+        ok: true,
+        awaitingPayment: res.updatedBooking.status === 'awaiting_payment',
+        message:
+          res.updatedBooking.status === 'awaiting_payment'
+            ? `تم الحجز مبدئياً (${res.updatedBooking.referenceCode}) — بانتظار التحويل المالي من الراكب خلال ${res.updatedBooking.paymentDeadlineMinutes ?? 60} دقيقة.${res.missingDocWarning ? ` ${res.missingDocWarning}` : ''}`
+            : res.missingDocWarning
+            ? `تم قبول الطلب محلياً وتحديث المقاعد. ${res.missingDocWarning}`
+            : 'تم قبول الطلب وتحديث المقاعد بنجاح.',
+        booking: res.updatedBooking,
+        missingDocWarning: res.missingDocWarning,
+      };
+    } else {
+      localResult = await new Promise<AcceptBookingResult>((resolve) => {
+        const tx = db.transaction(
+          [
+            STORE_TRIPS,
+            STORE_BOOKINGS,
+            STORE_MANIFESTS,
+            STORE_AUDIT_LOGS,
+            STORE_OUTBOX,
+            STORE_LEDGER_ENTRIES,
+          ],
+          'readwrite',
+        );
+        const bookingsStore = tx.objectStore(STORE_BOOKINGS);
+        const tripsStore = tx.objectStore(STORE_TRIPS);
+        const manifestsStore = tx.objectStore(STORE_MANIFESTS);
+        const auditStore = tx.objectStore(STORE_AUDIT_LOGS);
+        const outboxStore = tx.objectStore(STORE_OUTBOX);
+        const ledgerStore = tx.objectStore(STORE_LEDGER_ENTRIES);
+        let outcome: AcceptBookingResult = {
+          ok: false,
+          code: 'UNKNOWN_ERROR',
+          message: 'تعذّر قبول الطلب.',
+        };
+
+        bookingsStore.get(bookingId).onsuccess = (ev) => {
+          const booking = (ev.target as IDBRequest<MusafirBooking | undefined>).result;
+          if (!booking) {
+            outcome = { ok: false, code: 'INVALID_STATUS', message: 'الطلب غير موجود محلياً.' };
+            return;
+          }
+          tripsStore.get(booking.tripId).onsuccess = (tev) => {
+            const trip = (tev.target as IDBRequest<MusafirTrip | undefined>).result;
+            if (!trip) {
+              outcome = {
+                ok: false,
+                code: 'INVALID_STATUS',
+                message: 'الرحلة المرتبطة بهذا الطلب غير موجودة محلياً — حدّث الرحلات من السحابة.',
+              };
+              return;
+            }
+            bookingsStore.index('tripId').getAll(trip.id).onsuccess = (bev) => {
+              const tripBookings = (bev.target as IDBRequest<MusafirBooking[]>).result ?? [];
+              ledgerStore.index('bookingId').getAll(booking.id).onsuccess = (lev) => {
+                const existingLedger = (lev.target as IDBRequest<MusafirLedgerEntry[]>).result ?? [];
+                const res = applyAccept(booking, trip, tripBookings, existingLedger);
+                if ('error' in res) {
+                  outcome = {
+                    ok: false,
+                    code: res.errorCode,
+                    message: res.error ?? 'تعذّر قبول الطلب.',
+                  };
+                  return;
+                }
+                if ('alreadyConfirmed' in res) {
+                  outcome = {
+                    ok: true,
+                    alreadyConfirmed: true,
+                    code: 'ALREADY_CONFIRMED',
+                    booking: res.booking,
+                    missingDocWarning: res.missingDocWarning,
+                    message: res.message ?? 'هذا الطلب مؤكد بالفعل ولا يحتاج إعادة قبول.',
+                  };
+                  return;
+                }
+                tripsStore.put(res.updatedTrip);
+                bookingsStore.put(res.updatedBooking);
+                manifestsStore.put(res.manifest);
+                auditStore.put(res.auditEntry);
+                outboxStore.put(res.outboxItem);
+                for (const le of res.newLedgerEntries) {
+                  ledgerStore.put(le);
+                }
+                for (const lo of res.ledgerOutboxItems) {
+                  outboxStore.put(lo);
+                }
+                outcome = {
+                  ok: true,
+                  awaitingPayment: res.updatedBooking.status === 'awaiting_payment',
+                  message:
+                    res.updatedBooking.status === 'awaiting_payment'
+                      ? `تم الحجز مبدئياً (${res.updatedBooking.referenceCode}) — بانتظار التحويل المالي من الراكب خلال ${res.updatedBooking.paymentDeadlineMinutes ?? 60} دقيقة.${res.missingDocWarning ? ` ${res.missingDocWarning}` : ''}`
+                      : res.missingDocWarning
+                      ? `تم قبول الطلب محلياً وتحديث المقاعد ذرياً. ${res.missingDocWarning}`
+                      : 'تم قبول الطلب وتحديث المقاعد ذرياً.',
+                  booking: res.updatedBooking,
+                  missingDocWarning: res.missingDocWarning,
+                };
+              };
+            };
+          };
+        };
+
+        tx.oncomplete = () => resolve(outcome);
+        tx.onerror = () =>
+          resolve({
+            ok: false,
+            code: 'UNKNOWN_ERROR',
+            message: `UNKNOWN_ERROR: خطأ أثناء حفظ قبول الطلب محلياً (${tx.error?.message || 'IndexedDB'}).`,
+          });
+      });
+    }
+
+    if (localResult.ok && !localResult.alreadyConfirmed && localResult.booking) {
+      void emitMusafirLifecycleNotification(
+        buildMusafirLifecycleNotificationMeta({
+          event: 'booking_accepted',
+          booking: localResult.booking,
+          senderUid: actor.uid,
+          senderName: actor.label,
+        }),
       );
     }
 
-    updatedTrip.version = (trip.version ?? 1) + 1;
-    updatedTrip.updatedAt = nowIso;
-
-    const updatedBooking: MusafirBooking = {
-      ...booking,
-      status: 'confirmed',
-      syncState: 'pending_sync',
-      providerOwnerUid: trip.provider.ownerUid,
-    };
-
-    const nextBookings = tripBookings.map((b) => (b.id === booking.id ? updatedBooking : b));
-    const manifest = buildManifestFromTripAndBookings(updatedTrip, nextBookings);
-
-    const auditEntry: MusafirAuditLogEntry = {
-      id: generateId('aud'),
-      tripId: trip.id,
-      bookingId: booking.id,
-      action,
-      actorId: actor.uid,
-      actorLabel: actor.label,
-      summary: shouldLockCharter
-        ? `قبول الاستئجار الكامل وإغلاق جميع المقاعد (${trip.totalSeats}/${trip.totalSeats}) — ${booking.referenceCode}`
-        : `قبول وتأكيد الطلب (${booking.referenceCode})`,
-      metadata: {
-        seatNumbers: booking.seatNumbers,
-        seatsTotal: trip.totalSeats,
-        preservedParcelsCount: updatedTrip.parcelCount,
-      },
-      createdAt: nowIso,
-    };
-
-    const outboxItem: MusafirOutboxItem = {
-      opId: generateId('op'),
-      idempotencyKey: `${booking.id}:accept:${updatedTrip.version}`,
-      type: 'create_booking',
-      tripId: trip.id,
-      bookingId: booking.id,
-      expectedTripVersion: trip.version,
-      channel: booking.channel,
-      seatNumbers: booking.seatNumbers,
-      bookingKind: booking.kind,
-      payload: {
-        referenceCode: booking.referenceCode,
-        kind: booking.kind,
-        customerType: booking.customerType,
-        seatNumbers: booking.seatNumbers,
-        passenger: booking.passenger ?? null,
-        shipment: booking.shipment ?? null,
-        financials: booking.financials,
-        status: updatedBooking.status,
-        bookedByUserId: booking.bookedByUserId,
-        bookedByLabel: booking.bookedByLabel,
-      },
-      status: 'pending',
-      attempts: 0,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    };
-
-    const existingKeys = new Set(existingBookingLedger.map((e) => e.idempotencyKey));
-    const newLedgerEntries = buildBookingConfirmationLedgerEntries(
-      updatedBooking,
-      updatedTrip,
-      { uid: actor.uid, label: actor.label },
-      nowIso,
-    ).filter((le) => !existingKeys.has(le.idempotencyKey));
-    const ledgerOutboxItems = newLedgerEntries.map(buildLedgerOutboxItem);
-
-    return {
-      updatedTrip,
-      updatedBooking,
-      manifest,
-      auditEntry,
-      outboxItem,
-      newLedgerEntries,
-      ledgerOutboxItems,
-    };
-  };
-
-  if (!db) {
-    ensureMemorySeeded();
-    const booking = memoryFallback.bookings.get(bookingId);
-    if (!booking) return { ok: false, message: 'الطلب غير موجود.' };
-    const trip = memoryFallback.trips.get(booking.tripId);
-    if (!trip) return { ok: false, message: 'الرحلة غير موجودة.' };
-    const tripBookings = Array.from(memoryFallback.bookings.values()).filter((b) => b.tripId === trip.id);
-    const existingLedger = Array.from(memoryFallback.ledgerEntries.values()).filter(
-      (e) => e.bookingId === booking.id,
-    );
-    const res = applyAccept(booking, trip, tripBookings, existingLedger);
-    if ('error' in res) return { ok: false, message: res.error ?? 'تعذّر القبول.' };
-    memoryFallback.trips.set(res.updatedTrip.id, clone(res.updatedTrip));
-    memoryFallback.bookings.set(res.updatedBooking.id, clone(res.updatedBooking));
-    memoryFallback.manifests.set(res.manifest.tripId, clone(res.manifest));
-    memoryFallback.auditLogs.set(res.auditEntry.id, clone(res.auditEntry));
-    memoryFallback.outbox.set(res.outboxItem.opId, clone(res.outboxItem));
-    for (const le of res.newLedgerEntries) {
-      memoryFallback.ledgerEntries.set(le.id, clone(le));
-    }
-    for (const lo of res.ledgerOutboxItems) {
-      memoryFallback.outbox.set(lo.opId, clone(lo));
-    }
-    return { ok: true, message: 'تم قبول الطلب وتحديث المقاعد.', booking: res.updatedBooking };
-  }
-
-  return new Promise((resolve) => {
-    const tx = db.transaction(
-      [
-        STORE_TRIPS,
-        STORE_BOOKINGS,
-        STORE_MANIFESTS,
-        STORE_AUDIT_LOGS,
-        STORE_OUTBOX,
-        STORE_LEDGER_ENTRIES,
-      ],
-      'readwrite',
-    );
-    const bookingsStore = tx.objectStore(STORE_BOOKINGS);
-    const tripsStore = tx.objectStore(STORE_TRIPS);
-    const manifestsStore = tx.objectStore(STORE_MANIFESTS);
-    const auditStore = tx.objectStore(STORE_AUDIT_LOGS);
-    const outboxStore = tx.objectStore(STORE_OUTBOX);
-    const ledgerStore = tx.objectStore(STORE_LEDGER_ENTRIES);
-    let outcome: { ok: boolean; message: string; booking?: MusafirBooking } = {
-      ok: false,
-      message: 'تعذّر قبول الطلب.',
-    };
-
-    bookingsStore.get(bookingId).onsuccess = (ev) => {
-      const booking = (ev.target as IDBRequest<MusafirBooking | undefined>).result;
-      if (!booking) {
-        outcome = { ok: false, message: 'الطلب غير موجود.' };
-        return;
-      }
-      tripsStore.get(booking.tripId).onsuccess = (tev) => {
-        const trip = (tev.target as IDBRequest<MusafirTrip | undefined>).result;
-        if (!trip) {
-          outcome = { ok: false, message: 'الرحلة غير موجودة.' };
-          return;
-        }
-        bookingsStore.index('tripId').getAll(trip.id).onsuccess = (bev) => {
-          const tripBookings = (bev.target as IDBRequest<MusafirBooking[]>).result ?? [];
-          ledgerStore.index('bookingId').getAll(booking.id).onsuccess = (lev) => {
-            const existingLedger = (lev.target as IDBRequest<MusafirLedgerEntry[]>).result ?? [];
-            const res = applyAccept(booking, trip, tripBookings, existingLedger);
-            if ('error' in res) {
-              outcome = { ok: false, message: res.error ?? 'تعذّر القبول.' };
-              return;
-            }
-            tripsStore.put(res.updatedTrip);
-            bookingsStore.put(res.updatedBooking);
-            manifestsStore.put(res.manifest);
-            auditStore.put(res.auditEntry);
-            outboxStore.put(res.outboxItem);
-            for (const le of res.newLedgerEntries) {
-              ledgerStore.put(le);
-            }
-            for (const lo of res.ledgerOutboxItems) {
-              outboxStore.put(lo);
-            }
-            outcome = { ok: true, message: 'تم قبول الطلب وتحديث المقاعد ذرياً.', booking: res.updatedBooking };
+    // Attempt immediate cloud sync right after local commit so office UI reflects real cloud status
+    if (localResult.ok && !localResult.alreadyConfirmed && !options?.skipAutoSync && isBrowser()) {
+      try {
+        if (localResult.booking?.status === 'awaiting_payment') {
+          const cloudRes = await syncBookingPaymentLifecycleToCloud(localResult.booking);
+          if (cloudRes.ok) {
+            return {
+              ...localResult,
+              cloudSynced: true,
+              booking: { ...localResult.booking, syncState: 'synced' },
+            };
+          }
+          return {
+            ...localResult,
+            code: cloudRes.code === 'PERMISSION_DENIED' ? 'PERMISSION_DENIED' : localResult.code,
+            cloudSynced: false,
+            cloudError: cloudRes.message,
           };
+        }
+        const { syncSingleBookingOutbox } = await import('./musafirSync');
+        const syncRes = await syncSingleBookingOutbox(bookingId);
+        if (syncRes.status === 'synced') {
+          return {
+            ...localResult,
+            cloudSynced: true,
+            booking: localResult.booking ? { ...localResult.booking, syncState: 'synced' } : undefined,
+            message: localResult.missingDocWarning
+              ? `تم قبول الطلب وتأكيده محلياً وسحابياً. ${localResult.missingDocWarning}`
+              : 'تم قبول الطلب وتأكيده محلياً وسحابياً بنجاح.',
+          };
+        }
+        const diagCode =
+          syncRes.code === 'PERMISSION_DENIED'
+            ? 'PERMISSION_DENIED'
+            : syncRes.code === 'OWNER_UID_MISMATCH'
+              ? 'OWNER_UID_MISMATCH'
+              : undefined;
+        return {
+          ...localResult,
+          code: diagCode ?? localResult.code,
+          cloudSynced: false,
+          cloudError: syncRes.message,
+          message: `${localResult.message} (حالة السحابة: ${syncRes.message})`,
         };
-      };
-    };
+      } catch (syncErr) {
+        const errMsg = syncErr instanceof Error ? syncErr.message : String(syncErr);
+        return {
+          ...localResult,
+          cloudSynced: false,
+          cloudError: errMsg,
+          message: `${localResult.message} (تعذّرت المزامنة الفورية: ${errMsg})`,
+        };
+      }
+    }
 
-    tx.oncomplete = () => resolve(outcome);
-    tx.onerror = () => resolve({ ok: false, message: 'حدث خطأ أثناء قبول الطلب.' });
-  });
+    return localResult;
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      code: 'UNKNOWN_ERROR',
+      message: `UNKNOWN_ERROR: تعذّر تنفيذ قبول الطلب (${rawMsg}).`,
+    };
+  }
 }
 
 export async function rejectMusafirBooking(
@@ -4368,14 +4836,23 @@ export async function rejectMusafirBooking(
     if (!canManageProviderBooking(booking, actor, trip)) {
       return { error: 'غير مصرّح لك برفض طلبات مزوّد آخر.' };
     }
-    if (booking.status === 'cancelled' || booking.status === 'rejected') {
+    if (
+      booking.status === 'cancelled' ||
+      booking.status === 'rejected' ||
+      booking.status === 'cancelled_payment_timeout'
+    ) {
       return { error: 'الطلب ملغي أو مرفوض بالفعل.' };
     }
 
     const nowIso = new Date().toISOString();
     const updatedTrip = clone(trip);
     const activeParcels = tripBookings.filter(
-      (b) => b.id !== booking.id && b.kind === 'parcel' && b.status !== 'cancelled' && b.status !== 'rejected',
+      (b) =>
+        b.id !== booking.id &&
+        b.kind === 'parcel' &&
+        b.status !== 'cancelled' &&
+        b.status !== 'rejected' &&
+        b.status !== 'cancelled_payment_timeout',
     ).length;
 
     if (booking.kind === 'parcel') {
@@ -4495,6 +4972,15 @@ export async function rejectMusafirBooking(
     for (const lo of res.ledgerOutboxItems) {
       memoryFallback.outbox.set(lo.opId, clone(lo));
     }
+    void emitMusafirLifecycleNotification(
+      buildMusafirLifecycleNotificationMeta({
+        event: 'booking_rejected',
+        booking: res.updatedBooking,
+        senderUid: actor.uid,
+        senderName: actor.label,
+        reason: cleanReason,
+      }),
+    );
     return { ok: true, message: 'تم رفض الطلب وتحرير السعة وإثبات القيد العكسي عند الحاجة.', booking: res.updatedBooking };
   }
 
@@ -4559,7 +5045,20 @@ export async function rejectMusafirBooking(
       };
     };
 
-    tx.oncomplete = () => resolve(outcome);
+    tx.oncomplete = () => {
+      if (outcome.ok && outcome.booking) {
+        void emitMusafirLifecycleNotification(
+          buildMusafirLifecycleNotificationMeta({
+            event: 'booking_rejected',
+            booking: outcome.booking,
+            senderUid: actor.uid,
+            senderName: actor.label,
+            reason: cleanReason,
+          }),
+        );
+      }
+      resolve(outcome);
+    };
     tx.onerror = () => resolve({ ok: false, message: 'حدث خطأ أثناء رفض الطلب.' });
   });
 }
@@ -6100,6 +6599,7 @@ export interface SendMusafirInquiryMessageInput {
   templateId?: InquiryTemplateId;
   requiredDocumentType?: RequiredDocumentType;
   text: string;
+  tripSnapshot?: MusafirTrip;
 }
 
 export interface SendMusafirInquiryMessageResult {
@@ -6143,20 +6643,55 @@ export async function sendMusafirInquiryMessage(
     getMusafirInquiryMessages(),
   ]);
 
-  const trip = allTrips.find((t) => t.id === input.tripId);
-  if (!trip) {
+  const localTrip = allTrips.find((t) => t.id === input.tripId);
+  const validSnapshot =
+    input.tripSnapshot && input.tripSnapshot.id === input.tripId
+      ? input.tripSnapshot
+      : undefined;
+  const trip = localTrip ?? validSnapshot;
+
+  // Cache missing cloud trip snapshot into unified local store for future lookups (manifests/bookings/inquiries)
+  if (!localTrip && validSnapshot) {
+    void cacheCloudMusafirTrips([validSnapshot]).catch(() => undefined);
+  }
+
+  const matchedExistingThread =
+    (input.threadId
+      ? existingThreads.find((t) => t.id === input.threadId?.trim())
+      : undefined) ?? existingThreads.find((t) => t.tripId === input.tripId);
+
+  if (!trip && !matchedExistingThread && !input.tripId.trim()) {
     return { ok: false, code: 'NOT_FOUND', message: 'الرحلة المرتبطة بالاستفسار غير موجودة.' };
   }
 
-  const provider =
+  const resolvedProviderId =
+    input.providerId?.trim() ||
+    trip?.providerId ||
+    trip?.provider?.id ||
+    matchedExistingThread?.providerId ||
+    '';
+
+  const matchedProvider =
     allProviders.find(
-      (p) => p.id === (input.providerId || trip.providerId) || p.id === trip.provider.id,
-    ) ?? trip.provider;
+      (p) =>
+        (resolvedProviderId && p.id === resolvedProviderId) ||
+        (trip?.provider?.id && p.id === trip.provider.id),
+    ) ?? trip?.provider;
+
+  const fallbackProviderName =
+    matchedProvider?.name || matchedExistingThread?.providerName || 'مزوّد الرحلة';
+  const fallbackProviderAuthMode = matchedProvider?.authLinkMode ?? 'firebase_auth';
+  const fallbackProviderPhone = matchedProvider?.phone ?? '';
+  const fallbackProviderLinkStatus = matchedProvider
+    ? resolveProviderLinkStatus(matchedProvider)
+    : undefined;
+  const fallbackProviderIsActive = matchedProvider?.isActive ?? true;
 
   const expectedOwnerUid = (
-    trip.providerOwnerUid ||
-    trip.provider?.ownerUid ||
-    provider.ownerUid ||
+    trip?.providerOwnerUid ||
+    trip?.provider?.ownerUid ||
+    matchedProvider?.ownerUid ||
+    matchedExistingThread?.providerOwnerUid ||
     ''
   ).trim();
   const suppliedOwnerUid = (input.providerOwnerUid ?? expectedOwnerUid).trim();
@@ -6166,7 +6701,7 @@ export async function sendMusafirInquiryMessage(
       'عدم تطابق معرّف المكتب المربوط (providerOwnerUid) — تم رفض ربط الاستفسار بمكتب آخر.';
     await recordMusafirAuditLog({
       id: generateId('aud'),
-      tripId: trip.id,
+      tripId: input.tripId,
       action: 'inquiry_owner_mismatch',
       actorId: actor.uid,
       actorLabel: actor.label,
@@ -6182,11 +6717,11 @@ export async function sendMusafirInquiryMessage(
     if (!isAdminOrOwner) {
       await recordMusafirAuditLog({
         id: generateId('aud'),
-        tripId: trip.id,
+        tripId: input.tripId,
         action: 'inquiry_access_denied',
         actorId: actor.uid,
         actorLabel: actor.label,
-        summary: `محاولة رد غير مصرّح بها على استفسار رحلة «${provider.name}».`,
+        summary: `محاولة رد غير مصرّح بها على استفسار رحلة «${fallbackProviderName}».`,
         createdAt: nowIso,
       });
       return {
@@ -6200,13 +6735,13 @@ export async function sendMusafirInquiryMessage(
       !options?.skipIsolatedAuthCheck &&
       isBrowser() &&
       !actor.isAdmin &&
-      isRealFirebaseProviderMode(provider.authLinkMode)
+      isRealFirebaseProviderMode(fallbackProviderAuthMode)
     ) {
       const ownershipCheck = await checkIsolatedProviderSessionOwnership(expectedOwnerUid);
       if (!ownershipCheck.ok) {
         await recordMusafirAuditLog({
           id: generateId('aud'),
-          tripId: trip.id,
+          tripId: input.tripId,
           action:
             ownershipCheck.code === 'OWNER_UID_MISMATCH'
               ? 'inquiry_owner_mismatch'
@@ -6229,11 +6764,14 @@ export async function sendMusafirInquiryMessage(
     input.customerUid ||
     (input.senderRole === 'customer' ? actor.uid : '')
   ).trim();
+  const resolvedTripId = trip?.id ?? matchedExistingThread?.tripId ?? input.tripId.trim();
+  const finalProviderId = matchedProvider?.id || resolvedProviderId || 'unknown_provider';
+
   const resolvedThreadId =
     input.threadId?.trim() ||
     buildDeterministicInquiryThreadId({
-      tripId: trip.id,
-      providerId: provider.id,
+      tripId: resolvedTripId,
+      providerId: finalProviderId,
       customerUid: effectiveCustomerUid || 'guest',
     });
 
@@ -6259,30 +6797,42 @@ export async function sendMusafirInquiryMessage(
   }
 
   const prevThread = existingThreads.find((t) => t.id === resolvedThreadId);
-  const routeSummary = `${getCityNameAr(trip.originCityId)} ← ${getCityNameAr(trip.destinationCityId)}`;
+  const routeSummary = trip
+    ? `${getCityNameAr(trip.originCityId)} ← ${getCityNameAr(trip.destinationCityId)}`
+    : prevThread?.routeSummary ?? matchedExistingThread?.routeSummary ?? 'رحلة مسافر';
   const customerName =
     prevThread?.customerName ||
     (input.senderRole === 'customer' ? input.customerName?.trim() || actor.label : input.customerName?.trim() || 'مسافر');
+  const providerPhoneSource = fallbackProviderPhone || '';
+  const maskingProviderRef = matchedProvider ?? {
+    ownerUid: expectedOwnerUid,
+    authLinkMode: fallbackProviderAuthMode,
+    linkStatus: fallbackProviderLinkStatus,
+    isActive: fallbackProviderIsActive,
+  };
   const maskedCustomerPhone =
     prevThread?.customerPhoneMasked ||
-    maskInquiryContactPhone(input.customerPhone, provider);
-  const maskedProviderPhone = maskInquiryContactPhone(provider.phone, provider);
+    maskInquiryContactPhone(input.customerPhone, maskingProviderRef);
+  const maskedProviderPhone =
+    prevThread?.providerPhoneMasked ||
+    matchedExistingThread?.providerPhoneMasked ||
+    maskInquiryContactPhone(providerPhoneSource, maskingProviderRef);
 
   const nextRequiredDocType: RequiredDocumentType | undefined =
     input.senderRole === 'provider' && input.requiredDocumentType !== undefined
       ? input.requiredDocumentType
-      : prevThread?.requiredDocumentType ?? trip.requiredDocumentType;
+      : prevThread?.requiredDocumentType ?? trip?.requiredDocumentType;
 
   const thread: MusafirInquiryThread = {
     id: resolvedThreadId,
-    tripId: trip.id,
-    providerId: provider.id,
+    tripId: resolvedTripId,
+    providerId: finalProviderId,
     providerOwnerUid: expectedOwnerUid,
-    providerName: provider.name,
+    providerName: fallbackProviderName,
     providerPhoneMasked: maskedProviderPhone,
     routeSummary,
-    departureDate: trip.departureDate,
-    departureTime: trip.departureTime,
+    departureDate: trip?.departureDate ?? prevThread?.departureDate ?? matchedExistingThread?.departureDate ?? '',
+    departureTime: trip?.departureTime ?? prevThread?.departureTime ?? matchedExistingThread?.departureTime ?? '',
     customerUid: prevThread?.customerUid || effectiveCustomerUid || actor.uid,
     customerName,
     customerPhoneMasked: maskedCustomerPhone,
@@ -6308,12 +6858,12 @@ export async function sendMusafirInquiryMessage(
     id: targetMessageId,
     messageId: targetMessageId,
     threadId: thread.id,
-    tripId: trip.id,
-    providerId: provider.id,
+    tripId: resolvedTripId,
+    providerId: finalProviderId,
     providerOwnerUid: expectedOwnerUid,
     senderUid: actor.uid,
     senderRole: input.senderRole,
-    senderLabel: input.senderRole === 'provider' ? provider.name : customerName,
+    senderLabel: input.senderRole === 'provider' ? fallbackProviderName : customerName,
     templateId: input.templateId,
     requiredDocumentType:
       input.senderRole === 'provider' ? input.requiredDocumentType : undefined,
@@ -6328,15 +6878,15 @@ export async function sendMusafirInquiryMessage(
     opId: generateId('op'),
     idempotencyKey: `inq:${inquiryMessage.messageId}`,
     type: 'send_inquiry_message',
-    tripId: trip.id,
+    tripId: resolvedTripId,
     bookingId: inquiryMessage.messageId,
-    expectedTripVersion: trip.version ?? 1,
+    expectedTripVersion: trip?.version ?? 1,
     channel: 'app',
     seatNumbers: [],
     payload: {
       messageId: inquiryMessage.messageId,
       threadId: thread.id,
-      providerId: provider.id,
+      providerId: finalProviderId,
       providerOwnerUid: expectedOwnerUid,
       senderRole: inquiryMessage.senderRole,
     },
@@ -6348,14 +6898,14 @@ export async function sendMusafirInquiryMessage(
 
   const auditEntry: MusafirAuditLogEntry = {
     id: generateId('aud'),
-    tripId: trip.id,
+    tripId: resolvedTripId,
     action: input.senderRole === 'provider' ? 'inquiry_reply_sent' : 'inquiry_message_sent',
     actorId: actor.uid,
     actorLabel: actor.label,
     summary:
       input.senderRole === 'provider'
-        ? `رد المزوّد «${provider.name}» على استفسار رحلة (${routeSummary}) — messageId: ${inquiryMessage.messageId}`
-        : `استفسار عميل للرحلة (${routeSummary}) لدى «${provider.name}» — messageId: ${inquiryMessage.messageId}`,
+        ? `رد المزوّد «${fallbackProviderName}» على استفسار رحلة (${routeSummary}) — messageId: ${inquiryMessage.messageId}`
+        : `استفسار عميل للرحلة (${routeSummary}) لدى «${fallbackProviderName}» — messageId: ${inquiryMessage.messageId}`,
     createdAt: nowIso,
   };
 
@@ -6384,8 +6934,12 @@ export async function sendMusafirInquiryMessage(
   let cloudError: string | undefined;
 
   if (!options?.skipCloudSync) {
-    const isRealFb = isRealFirebaseProviderMode(provider.authLinkMode);
-    const linkStatus = resolveProviderLinkStatus(provider);
+    const isRealFb = isRealFirebaseProviderMode(fallbackProviderAuthMode);
+    const linkStatus = matchedProvider
+      ? resolveProviderLinkStatus(matchedProvider)
+      : isLinkedProviderOwnerUid(expectedOwnerUid)
+        ? 'linked'
+        : 'pending_link';
     if (isRealFb && linkStatus === 'pending_link') {
       const pendingMsg =
         'المزوّد بحالة بانتظار الربط (pending_link) — عدم تطابق/اكتمال providerOwnerUid للمزامنة السحابية.';
@@ -6402,7 +6956,7 @@ export async function sendMusafirInquiryMessage(
       });
       await recordMusafirAuditLog({
         id: generateId('aud'),
-        tripId: trip.id,
+        tripId: resolvedTripId,
         action: 'inquiry_owner_mismatch',
         actorId: actor.uid,
         actorLabel: actor.label,
@@ -6424,6 +6978,7 @@ export async function sendMusafirInquiryMessage(
           lastError: undefined,
           updatedAt: new Date().toISOString(),
         });
+        await emitInquiryAppNotification(thread, inquiryMessage);
       } else {
         cloudError = cloudRes.message;
         const nextSyncState =
@@ -6445,7 +7000,7 @@ export async function sendMusafirInquiryMessage(
         });
         await recordMusafirAuditLog({
           id: generateId('aud'),
-          tripId: trip.id,
+          tripId: resolvedTripId,
           action:
             cloudRes.code === 'OWNER_UID_MISMATCH'
               ? 'inquiry_owner_mismatch'
@@ -6473,6 +7028,25 @@ export async function sendMusafirInquiryMessage(
     cloudSynced,
     cloudError,
   };
+}
+
+async function emitInquiryAppNotification(
+  thread: MusafirInquiryThread,
+  msg: MusafirInquiryMessage,
+): Promise<void> {
+  if (!isBrowser()) return;
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+  const meta = buildInquiryNotificationMeta(thread, msg);
+  if (!meta) return;
+  try {
+    const { createAppNotification } = await import('../../../services/notificationService');
+    await createAppNotification(meta);
+  } catch (err) {
+    console.warn(
+      'Skipped inquiry app notification:',
+      err instanceof Error ? err.message : String(err),
+    );
+  }
 }
 
 export async function markMusafirInquiryThreadRead(
@@ -6626,6 +7200,11 @@ export async function retryUploadMusafirInquiryMessage(
         updatedAt: new Date().toISOString(),
       });
     }
+    const threads = await getMusafirInquiryThreads();
+    const matchedThread = threads.find((t) => t.id === msg.threadId);
+    if (matchedThread) {
+      await emitInquiryAppNotification(matchedThread, msg);
+    }
     return { ok: true, cloudSynced: true, message: 'تمت مزامنة رسالة الاستفسار بنجاح.' };
   }
 
@@ -6667,6 +7246,1021 @@ export async function retryUploadMusafirInquiryMessage(
     message: res.message,
   };
 }
+
+export type UpdateBookingSeatsResult =
+  | {
+      ok: true;
+      booking: MusafirBooking;
+      updatedTrip: MusafirTrip;
+      message: string;
+    }
+  | {
+      ok: false;
+      code:
+        | 'BOOKING_NOT_FOUND'
+        | 'TRIP_NOT_FOUND'
+        | 'PERMISSION_DENIED'
+        | 'SEAT_CONFLICT'
+        | 'VALIDATION_ERROR';
+      message: string;
+      conflictingSeats?: string[];
+    };
+
+/**
+ * Allows the owning provider or an admin to add/remove seats inside an existing active
+ * seat booking while keeping the same normalizedPhone and referenceCode (preventing duplicate phone bookings).
+ */
+export async function updateMusafirBookingSeats(
+  bookingId: string,
+  nextSeatNumbers: string[],
+  actor: { uid: string; label: string; isAdmin?: boolean },
+): Promise<UpdateBookingSeatsResult> {
+  const cleanedSeats = Array.from(
+    new Set(nextSeatNumbers.map((s) => s.trim()).filter(Boolean)),
+  );
+  if (cleanedSeats.length === 0) {
+    return {
+      ok: false,
+      code: 'VALIDATION_ERROR',
+      message: 'يجب اختيار مقعد واحد على الأقل داخل الحجز القائم.',
+    };
+  }
+
+  const allBookings = await getMusafirBookings();
+  const booking = allBookings.find((b) => b.id === bookingId);
+  if (!booking) {
+    return { ok: false, code: 'BOOKING_NOT_FOUND', message: 'الحجز غير موجود محلياً.' };
+  }
+  if (booking.kind !== 'seat') {
+    return {
+      ok: false,
+      code: 'VALIDATION_ERROR',
+      message: 'تعديل عدد المقاعد متاح فقط لحجوزات المقاعد الفردية/المتعددة.',
+    };
+  }
+  if (booking.status === 'cancelled' || booking.status === 'rejected') {
+    return {
+      ok: false,
+      code: 'VALIDATION_ERROR',
+      message: 'لا يمكن تعديل مقاعد حجز ملغي أو مرفوض.',
+    };
+  }
+
+  const allTrips = await getMusafirTrips({ includeMockData: true, allowSeed: false });
+  const trip = allTrips.find((t) => t.id === booking.tripId);
+  if (!trip) {
+    return { ok: false, code: 'TRIP_NOT_FOUND', message: 'الرحلة المرتبطة بالحجز غير موجودة.' };
+  }
+
+  const expectedOwnerUid = (booking.providerOwnerUid || trip.providerOwnerUid || trip.provider?.ownerUid || '').trim();
+  const isOwner = Boolean(expectedOwnerUid) && actor.uid.trim() === expectedOwnerUid;
+  if (!actor.isAdmin && !isOwner) {
+    return {
+      ok: false,
+      code: 'PERMISSION_DENIED',
+      message: 'تعديل مقاعد الحجز متاح فقط لصاحب المكتب/المزوّد أو المسؤول.',
+    };
+  }
+
+  const currentSet = new Set(booking.seatNumbers);
+  const requestedSet = new Set(cleanedSeats);
+  const seatByNum = new Map(trip.seats.map((s) => [s.seatNumber, s]));
+  const conflictingSeats: string[] = [];
+
+  for (const num of cleanedSeats) {
+    const seat = seatByNum.get(num);
+    if (!seat) {
+      conflictingSeats.push(num);
+      continue;
+    }
+    const heldByThisBooking =
+      currentSet.has(num) || seat.reservedByBookingId === booking.id;
+    if (!heldByThisBooking && seat.status !== 'available') {
+      conflictingSeats.push(num);
+    }
+  }
+
+  if (conflictingSeats.length > 0) {
+    return {
+      ok: false,
+      code: 'SEAT_CONFLICT',
+      conflictingSeats,
+      message: `المقاعد (${conflictingSeats.join(', ')}) محجوزة لحجز آخر ولا يمكن إضافتها حالياً.`,
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const nextSeatStatus = booking.status === 'pending_negotiation' ? 'held' : 'booked';
+  const nextTripSeats = trip.seats.map((seat) => {
+    const isNowSelected = requestedSet.has(seat.seatNumber);
+    const wasHeldByThis = currentSet.has(seat.seatNumber) || seat.reservedByBookingId === booking.id;
+    if (isNowSelected) {
+      return {
+        ...seat,
+        status: nextSeatStatus as typeof seat.status,
+        reservedByBookingId: booking.id,
+        genderLock: booking.passenger?.gender ?? seat.genderLock,
+        channel: booking.channel,
+      };
+    }
+    if (wasHeldByThis) {
+      return {
+        seatNumber: seat.seatNumber,
+        row: seat.row,
+        col: seat.col,
+        status: 'available' as const,
+        label: seat.label,
+      };
+    }
+    return seat;
+  });
+
+  const updatedTrip: MusafirTrip = {
+    ...trip,
+    seats: nextTripSeats,
+    version: (trip.version ?? 1) + 1,
+    updatedAt: nowIso,
+  };
+
+  const commissionSpec = resolveCommissionSpec(trip);
+  const subtotalAmount = trip.seatPrice * cleanedSeats.length;
+  const updatedFinancials = calculateMusafirFinancials({
+    subtotalAmount,
+    currency: trip.currency,
+    commissionRate: commissionSpec.legacyRate,
+    commissionMode: commissionSpec.mode,
+    commissionValue: commissionSpec.value,
+    commissionCurrency: commissionSpec.currency,
+    seatCount: cleanedSeats.length,
+    collectedBy: booking.financials.collectedBy,
+    isNegotiationPending: booking.status === 'pending_negotiation',
+  });
+
+  const updatedBooking: MusafirBooking = {
+    ...booking,
+    seatNumbers: cleanedSeats,
+    financials: {
+      ...updatedFinancials,
+      settlementStatus: booking.financials.settlementStatus,
+    },
+    syncState: 'pending_sync',
+    normalizedPhone:
+      booking.normalizedPhone || normalizeMusafirPhone(booking.passenger?.phone || '') || undefined,
+  };
+
+  const db = await openMusafirDb();
+  if (!db) {
+    memoryFallback.trips.set(updatedTrip.id, clone(updatedTrip));
+    memoryFallback.bookings.set(updatedBooking.id, clone(updatedBooking));
+  } else {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction([STORE_TRIPS, STORE_BOOKINGS], 'readwrite');
+      tx.objectStore(STORE_TRIPS).put(updatedTrip);
+      tx.objectStore(STORE_BOOKINGS).put(updatedBooking);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('فشل حفظ تعديل المقاعد.'));
+    });
+  }
+
+  await saveMusafirOutboxItem({
+    opId: generateId('op'),
+    idempotencyKey: `${booking.id}:seats:v${updatedTrip.version}`,
+    type: 'update_booking_seats',
+    tripId: trip.id,
+    bookingId: booking.id,
+    expectedTripVersion: trip.version,
+    channel: booking.channel,
+    seatNumbers: cleanedSeats,
+    bookingKind: 'seat',
+    payload: {
+      referenceCode: booking.referenceCode,
+      providerId: booking.providerId,
+      providerOwnerUid: expectedOwnerUid,
+      seatNumbers: cleanedSeats,
+      previousSeatNumbers: booking.seatNumbers,
+      financials: updatedBooking.financials,
+      normalizedPhone: updatedBooking.normalizedPhone ?? null,
+    },
+    status: 'pending',
+    attempts: 0,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  });
+
+  await recordMusafirAuditLog({
+    id: generateId('aud'),
+    tripId: trip.id,
+    bookingId: booking.id,
+    action: 'booking_seats_updated',
+    actorId: actor.uid,
+    actorLabel: actor.label,
+    summary: `تعديل مقاعد الحجز ${booking.referenceCode} من (${booking.seatNumbers.join(', ')}) إلى (${cleanedSeats.join(', ')}).`,
+    metadata: {
+      seatNumbers: cleanedSeats,
+      currency: updatedBooking.financials.currency,
+      amount: updatedBooking.financials.subtotalAmount,
+    },
+    createdAt: nowIso,
+  });
+
+  return {
+    ok: true,
+    booking: updatedBooking,
+    updatedTrip,
+    message: `تم تحديث مقاعد الحجز ${booking.referenceCode} إلى (${cleanedSeats.join(', ')}) بنجاح.`,
+  };
+}
+
+/**
+ * Updates a provider's bank accounts (enable/disable without deletion) and default payment deadline.
+ * Also refreshes embedded trip.provider snapshots so passengers always see accurate active banks.
+ */
+export async function updateMusafirProviderBanks(
+  providerId: string,
+  input: {
+    banks: MusafirBankAccount[];
+    defaultPaymentDeadlineMinutes?: number;
+  },
+  actor: MusafirActor,
+): Promise<{ ok: boolean; message: string; provider?: MusafirProvider }> {
+  const cleanProviderId = (providerId || '').trim();
+  if (!cleanProviderId) {
+    return { ok: false, message: 'معرّف المكتب غير صالح.' };
+  }
+  const sanitizedBanks: MusafirBankAccount[] = (input.banks || [])
+    .map((b, idx) => ({
+      id: (b.id || `bank_${idx + 1}`).trim().slice(0, 64),
+      bankName: (b.bankName || '').trim().slice(0, 80),
+      accountNumber: (b.accountNumber || '').trim().slice(0, 80),
+      beneficiaryName: (b.beneficiaryName || '').trim().slice(0, 100) || undefined,
+      note: (b.note || '').trim().slice(0, 200) || undefined,
+      isActive: Boolean(b.isActive),
+    }))
+    .filter((b) => b.bankName.length > 0 && b.accountNumber.length > 0)
+    .slice(0, 10);
+
+  const deadlineMinutes =
+    typeof input.defaultPaymentDeadlineMinutes === 'number' &&
+    Number.isFinite(input.defaultPaymentDeadlineMinutes)
+      ? Math.max(5, Math.min(10080, Math.round(input.defaultPaymentDeadlineMinutes)))
+      : undefined;
+
+  const nowIso = new Date().toISOString();
+  const db = await openMusafirDb();
+
+  const canEdit = (provider: MusafirProvider) =>
+    Boolean(actor.isAdmin || (provider.ownerUid && provider.ownerUid === actor.uid));
+
+  if (!db) {
+    ensureMemorySeeded();
+    const provider = memoryFallback.providers.get(cleanProviderId);
+    if (!provider) return { ok: false, message: 'المكتب غير موجود.' };
+    if (!canEdit(provider)) {
+      return { ok: false, message: 'غير مصرّح لك بتعديل الحسابات البنكية لمكتب آخر.' };
+    }
+    const updatedProvider: MusafirProvider = {
+      ...provider,
+      banks: sanitizedBanks,
+      defaultPaymentDeadlineMinutes: deadlineMinutes ?? provider.defaultPaymentDeadlineMinutes ?? 60,
+    };
+    memoryFallback.providers.set(updatedProvider.id, clone(updatedProvider));
+    for (const [tid, t] of memoryFallback.trips.entries()) {
+      if (t.providerId === updatedProvider.id) {
+        memoryFallback.trips.set(tid, clone({ ...t, provider: updatedProvider }));
+      }
+    }
+    memoryFallback.auditLogs.set(
+      generateId('aud'),
+      clone({
+        id: generateId('aud'),
+        action: 'provider_bank_updated',
+        actorId: actor.uid,
+        actorLabel: actor.label,
+        summary: `تحديث الحسابات البنكية لمكتب «${updatedProvider.name}» (${sanitizedBanks.filter((b) => b.isActive).length} مفعّل من ${sanitizedBanks.length}).`,
+        createdAt: nowIso,
+      }),
+    );
+    return { ok: true, message: 'تم حفظ الحسابات البنكية ومهلة الدفع بنجاح.', provider: updatedProvider };
+  }
+
+  return new Promise((resolve) => {
+    const tx = db.transaction([STORE_PROVIDERS, STORE_TRIPS, STORE_AUDIT_LOGS], 'readwrite');
+    const provStore = tx.objectStore(STORE_PROVIDERS);
+    const tripsStore = tx.objectStore(STORE_TRIPS);
+    const auditStore = tx.objectStore(STORE_AUDIT_LOGS);
+    let outcome: { ok: boolean; message: string; provider?: MusafirProvider } = {
+      ok: false,
+      message: 'تعذّر حفظ الحسابات البنكية.',
+    };
+
+    provStore.get(cleanProviderId).onsuccess = (ev) => {
+      const provider = (ev.target as IDBRequest<MusafirProvider | undefined>).result;
+      if (!provider) {
+        outcome = { ok: false, message: 'المكتب غير موجود.' };
+        return;
+      }
+      if (!canEdit(provider)) {
+        outcome = { ok: false, message: 'غير مصرّح لك بتعديل الحسابات البنكية لمكتب آخر.' };
+        return;
+      }
+      const updatedProvider: MusafirProvider = {
+        ...provider,
+        banks: sanitizedBanks,
+        defaultPaymentDeadlineMinutes: deadlineMinutes ?? provider.defaultPaymentDeadlineMinutes ?? 60,
+      };
+      provStore.put(updatedProvider);
+      tripsStore.getAll().onsuccess = (tev) => {
+        const allTrips = (tev.target as IDBRequest<MusafirTrip[]>).result ?? [];
+        for (const t of allTrips) {
+          if (t.providerId === updatedProvider.id) {
+            tripsStore.put({ ...t, provider: updatedProvider });
+          }
+        }
+      };
+      auditStore.put({
+        id: generateId('aud'),
+        action: 'provider_bank_updated',
+        actorId: actor.uid,
+        actorLabel: actor.label,
+        summary: `تحديث الحسابات البنكية لمكتب «${updatedProvider.name}» (${sanitizedBanks.filter((b) => b.isActive).length} مفعّل من ${sanitizedBanks.length}).`,
+        createdAt: nowIso,
+      } satisfies MusafirAuditLogEntry);
+      outcome = {
+        ok: true,
+        message: 'تم حفظ الحسابات البنكية ومهلة الدفع بنجاح.',
+        provider: updatedProvider,
+      };
+    };
+
+    tx.oncomplete = () => resolve(outcome);
+    tx.onerror = () => resolve({ ok: false, message: 'تعذّر تحديث الحسابات البنكية محلياً.' });
+  });
+}
+
+/**
+ * Passenger submits bank transfer reference and/or protected receipt metadata while booking is awaiting_payment.
+ * Never allows raw base64/dataURL inside transferReceipt.fileKey.
+ */
+export async function submitBookingTransferDetails(
+  bookingId: string,
+  input: {
+    transferReference?: string;
+    transferReceipt?: MusafirTravelDocumentMeta;
+  },
+  actor: { uid: string; label: string },
+  options?: { skipCloudSync?: boolean },
+): Promise<{ ok: boolean; message: string; booking?: MusafirBooking }> {
+  const cleanRef = (input.transferReference || '').trim().slice(0, 120);
+  const receipt = input.transferReceipt;
+  if (!cleanRef && !receipt) {
+    return { ok: false, message: 'يرجى إدخال رقم الحوالة أو إرفاق صورة إيصال التحويل.' };
+  }
+  if (receipt && (/data:image\//i.test(receipt.fileKey) || receipt.fileKey.length > 260)) {
+    return { ok: false, message: 'مفتاح إيصال التحويل غير آمن — يجب الرفع عبر المسار المحمي فقط.' };
+  }
+
+  const nowIso = new Date().toISOString();
+  const db = await openMusafirDb();
+
+  const validateAndApply = (booking: MusafirBooking): { error?: string; updated?: MusafirBooking; audit?: MusafirAuditLogEntry } => {
+    if (booking.status !== 'awaiting_payment') {
+      return { error: 'لا يمكن إرسال بيانات التحويل إلا للحجوزات التي بحالة «بانتظار التحويل المالي».' };
+    }
+    if (booking.paymentDeadlineAt && Date.parse(nowIso) >= Date.parse(booking.paymentDeadlineAt)) {
+      return { error: 'انتهت مهلة التحويل المالي لهذا الحجز.' };
+    }
+    if (booking.bookedByUserId && actor.uid && booking.bookedByUserId !== actor.uid) {
+      return { error: 'غير مصرّح لك بتعديل بيانات التحويل لحجز مسافر آخر.' };
+    }
+    const updated: MusafirBooking = {
+      ...booking,
+      transferReference: cleanRef || booking.transferReference,
+      transferReceipt: receipt ?? booking.transferReceipt,
+      transferSubmittedAt: nowIso,
+      paymentStatus: 'submitted',
+      syncState: 'pending_sync',
+    };
+    const audit: MusafirAuditLogEntry = {
+      id: generateId('aud'),
+      tripId: booking.tripId,
+      bookingId: booking.id,
+      action: 'payment_transfer_submitted',
+      actorId: actor.uid,
+      actorLabel: actor.label,
+      summary: `إرسال بيانات التحويل المالي للحجز (${booking.referenceCode})${cleanRef ? ` — رقم الحوالة: ${cleanRef}` : ''}${receipt ? ' + إيصال مرفق' : ''}.`,
+      createdAt: nowIso,
+    };
+    return { updated, audit };
+  };
+
+  let savedBooking: MusafirBooking | undefined;
+  if (!db) {
+    ensureMemorySeeded();
+    const booking = memoryFallback.bookings.get(bookingId);
+    if (!booking) return { ok: false, message: 'الحجز غير موجود.' };
+    const res = validateAndApply(booking);
+    if (res.error || !res.updated || !res.audit) return { ok: false, message: res.error ?? 'تعذّر حفظ التحويل.' };
+    memoryFallback.bookings.set(res.updated.id, clone(res.updated));
+    memoryFallback.auditLogs.set(res.audit.id, clone(res.audit));
+    savedBooking = res.updated;
+  } else {
+    const idbRes = await new Promise<{ ok: boolean; message: string; booking?: MusafirBooking }>((resolve) => {
+      const tx = db.transaction([STORE_BOOKINGS, STORE_AUDIT_LOGS], 'readwrite');
+      const bkStore = tx.objectStore(STORE_BOOKINGS);
+      const audStore = tx.objectStore(STORE_AUDIT_LOGS);
+      let outcome: { ok: boolean; message: string; booking?: MusafirBooking } = {
+        ok: false,
+        message: 'تعذّر حفظ بيانات التحويل.',
+      };
+      bkStore.get(bookingId).onsuccess = (ev) => {
+        const booking = (ev.target as IDBRequest<MusafirBooking | undefined>).result;
+        if (!booking) {
+          outcome = { ok: false, message: 'الحجز غير موجود.' };
+          return;
+        }
+        const res = validateAndApply(booking);
+        if (res.error || !res.updated || !res.audit) {
+          outcome = { ok: false, message: res.error ?? 'تعذّر حفظ بيانات التحويل.' };
+          return;
+        }
+        bkStore.put(res.updated);
+        audStore.put(res.audit);
+        outcome = { ok: true, message: 'تم إرسال بيانات التحويل للمكتب للمراجعة والتأكيد.', booking: res.updated };
+      };
+      tx.oncomplete = () => resolve(outcome);
+      tx.onerror = () => resolve({ ok: false, message: 'تعذّر حفظ بيانات التحويل محلياً.' });
+    });
+    if (!idbRes.ok || !idbRes.booking) return idbRes;
+    savedBooking = idbRes.booking;
+  }
+
+  void emitMusafirLifecycleNotification(
+    buildMusafirLifecycleNotificationMeta({
+      event: 'transfer_submitted',
+      booking: savedBooking,
+      senderUid: actor.uid,
+      senderName: actor.label,
+      eventKeySuffix: cleanRef || 'rcpt',
+    }),
+  );
+
+  if (!options?.skipCloudSync && isBrowser()) {
+    const cloudRes = await syncPassengerTransferToCloud(savedBooking);
+    if (cloudRes.ok) {
+      savedBooking = { ...savedBooking, syncState: 'synced' };
+    }
+  }
+
+  return {
+    ok: true,
+    booking: savedBooking,
+    message: 'تم إرسال بيانات التحويل المالي بنجاح وبانتظار تأكيد المكتب.',
+  };
+}
+
+/**
+ * Office/provider confirms receipt of bank transfer -> marks booking confirmed and posts idempotent ledger charge.
+ */
+export async function confirmBookingPaymentTransfer(
+  bookingId: string,
+  actor: MusafirActor,
+  options?: { skipCloudSync?: boolean },
+): Promise<{ ok: boolean; message: string; booking?: MusafirBooking }> {
+  const nowIso = new Date().toISOString();
+  const db = await openMusafirDb();
+
+  const applyConfirm = (
+    booking: MusafirBooking,
+    trip: MusafirTrip,
+    tripBookings: MusafirBooking[],
+    existingLedger: MusafirLedgerEntry[],
+  ) => {
+    if (!canManageProviderBooking(booking, actor, trip)) {
+      return { error: 'OWNER_UID_MISMATCH: غير مصرّح لك بتأكيد تحويلات مكتب آخر.' };
+    }
+    if (booking.status === 'confirmed' && booking.paymentStatus === 'confirmed') {
+      return { alreadyDone: true as const, booking };
+    }
+    if (booking.status !== 'awaiting_payment') {
+      return { error: 'لا يمكن تأكيد التحويل المالي إلا لطلب في حالة «بانتظار التحويل المالي».' };
+    }
+    const updatedTrip = clone(trip);
+    if (booking.kind === 'seat') {
+      updatedTrip.seats = updatedTrip.seats.map((s) =>
+        booking.seatNumbers.includes(s.seatNumber) || s.reservedByBookingId === booking.id
+          ? { ...s, status: 'booked', reservedByBookingId: booking.id, holdExpiresAt: undefined }
+          : s,
+      );
+    } else if (booking.kind === 'full_vehicle') {
+      updatedTrip.fullCharterBookingId = booking.id;
+      updatedTrip.seats = updatedTrip.seats.map((s) => ({
+        ...s,
+        status: 'charter_locked',
+        reservedByBookingId: booking.id,
+        holdExpiresAt: undefined,
+        channel: booking.channel,
+      }));
+    }
+    updatedTrip.version = (trip.version ?? 1) + 1;
+    updatedTrip.updatedAt = nowIso;
+
+    const updatedBooking: MusafirBooking = {
+      ...booking,
+      status: 'confirmed',
+      paymentStatus: 'confirmed',
+      paymentConfirmedAt: nowIso,
+      paymentConfirmedBy: actor.uid,
+      syncState: 'pending_sync',
+    };
+    const nextBookings = tripBookings.map((b) => (b.id === booking.id ? updatedBooking : b));
+    const manifest = buildManifestFromTripAndBookings(updatedTrip, nextBookings);
+    const audit: MusafirAuditLogEntry = {
+      id: generateId('aud'),
+      tripId: trip.id,
+      bookingId: booking.id,
+      action: 'payment_transfer_confirmed',
+      actorId: actor.uid,
+      actorLabel: actor.label,
+      summary: `تأكيد استلام التحويل المالي وتثبيت الحجز (${booking.referenceCode})${booking.transferReference ? ` — حوالة: ${booking.transferReference}` : ''}.`,
+      createdAt: nowIso,
+    };
+    const existingKeys = new Set(existingLedger.map((e) => e.idempotencyKey));
+    const newLedgerEntries = buildBookingConfirmationLedgerEntries(
+      updatedBooking,
+      updatedTrip,
+      { uid: actor.uid, label: actor.label },
+      nowIso,
+    ).filter((le) => !existingKeys.has(le.idempotencyKey));
+    const ledgerOutboxItems = newLedgerEntries.map(buildLedgerOutboxItem);
+
+    return { updatedTrip, updatedBooking, manifest, audit, newLedgerEntries, ledgerOutboxItems };
+  };
+
+  let confirmedBooking: MusafirBooking | undefined;
+  let alreadyDone = false;
+
+  if (!db) {
+    ensureMemorySeeded();
+    const booking = memoryFallback.bookings.get(bookingId);
+    if (!booking) return { ok: false, message: 'الحجز غير موجود.' };
+    const trip = memoryFallback.trips.get(booking.tripId);
+    if (!trip) return { ok: false, message: 'الرحلة المرتبطة غير موجودة.' };
+    const tripBookings = Array.from(memoryFallback.bookings.values()).filter((b) => b.tripId === trip.id);
+    const existingLedger = Array.from(memoryFallback.ledgerEntries.values()).filter((e) => e.bookingId === booking.id);
+    const res = applyConfirm(booking, trip, tripBookings, existingLedger);
+    if ('error' in res) return { ok: false, message: res.error ?? 'تعذّر التأكيد.' };
+    if ('alreadyDone' in res) {
+      confirmedBooking = res.booking;
+      alreadyDone = true;
+    } else {
+      memoryFallback.trips.set(res.updatedTrip.id, clone(res.updatedTrip));
+      memoryFallback.bookings.set(res.updatedBooking.id, clone(res.updatedBooking));
+      memoryFallback.manifests.set(res.manifest.tripId, clone(res.manifest));
+      memoryFallback.auditLogs.set(res.audit.id, clone(res.audit));
+      for (const le of res.newLedgerEntries) {
+        const exists = Array.from(memoryFallback.ledgerEntries.values()).some((x) => x.idempotencyKey === le.idempotencyKey);
+        if (!exists) memoryFallback.ledgerEntries.set(le.id, clone(le));
+      }
+      for (const lo of res.ledgerOutboxItems) {
+        memoryFallback.outbox.set(lo.opId, clone(lo));
+      }
+      confirmedBooking = res.updatedBooking;
+    }
+  } else {
+    const idbRes = await new Promise<{ ok: boolean; alreadyDone?: boolean; message: string; booking?: MusafirBooking }>((resolve) => {
+      const tx = db.transaction(
+        [STORE_TRIPS, STORE_BOOKINGS, STORE_MANIFESTS, STORE_AUDIT_LOGS, STORE_LEDGER_ENTRIES, STORE_OUTBOX],
+        'readwrite',
+      );
+      const bkStore = tx.objectStore(STORE_BOOKINGS);
+      const trStore = tx.objectStore(STORE_TRIPS);
+      const mnStore = tx.objectStore(STORE_MANIFESTS);
+      const audStore = tx.objectStore(STORE_AUDIT_LOGS);
+      const ledStore = tx.objectStore(STORE_LEDGER_ENTRIES);
+      const obStore = tx.objectStore(STORE_OUTBOX);
+      let outcome: { ok: boolean; alreadyDone?: boolean; message: string; booking?: MusafirBooking } = {
+        ok: false,
+        message: 'تعذّر تأكيد التحويل المالي.',
+      };
+
+      bkStore.get(bookingId).onsuccess = (ev) => {
+        const booking = (ev.target as IDBRequest<MusafirBooking | undefined>).result;
+        if (!booking) {
+          outcome = { ok: false, message: 'الحجز غير موجود.' };
+          return;
+        }
+        trStore.get(booking.tripId).onsuccess = (tev) => {
+          const trip = (tev.target as IDBRequest<MusafirTrip | undefined>).result;
+          if (!trip) {
+            outcome = { ok: false, message: 'الرحلة المرتبطة غير موجودة.' };
+            return;
+          }
+          bkStore.index('tripId').getAll(trip.id).onsuccess = (bev) => {
+            const tripBookings = (bev.target as IDBRequest<MusafirBooking[]>).result ?? [];
+            ledStore.index('bookingId').getAll(booking.id).onsuccess = (lev) => {
+              const existingLedger = (lev.target as IDBRequest<MusafirLedgerEntry[]>).result ?? [];
+              const res = applyConfirm(booking, trip, tripBookings, existingLedger);
+              if ('error' in res) {
+                outcome = { ok: false, message: res.error ?? 'تعذّر التأكيد.' };
+                return;
+              }
+              if ('alreadyDone' in res) {
+                outcome = { ok: true, alreadyDone: true, message: 'تم تأكيد التحويل لهذا الحجز مسبقاً.', booking: res.booking };
+                return;
+              }
+              trStore.put(res.updatedTrip);
+              bkStore.put(res.updatedBooking);
+              mnStore.put(res.manifest);
+              audStore.put(res.audit);
+              for (const le of res.newLedgerEntries) ledStore.put(le);
+              for (const lo of res.ledgerOutboxItems) obStore.put(lo);
+              outcome = { ok: true, message: 'تم تأكيد التحويل المالي وتثبيت الحجز نهائياً.', booking: res.updatedBooking };
+            };
+          };
+        };
+      };
+
+      tx.oncomplete = () => resolve(outcome);
+      tx.onerror = () => resolve({ ok: false, message: 'تعذّر تأكيد التحويل المالي محلياً.' });
+    });
+    if (!idbRes.ok || !idbRes.booking) return idbRes;
+    confirmedBooking = idbRes.booking;
+    alreadyDone = Boolean(idbRes.alreadyDone);
+  }
+
+  if (!alreadyDone && confirmedBooking) {
+    void emitMusafirLifecycleNotification(
+      buildMusafirLifecycleNotificationMeta({
+        event: 'transfer_confirmed',
+        booking: confirmedBooking,
+        senderUid: actor.uid,
+        senderName: actor.label,
+      }),
+    );
+    if (!options?.skipCloudSync && isBrowser()) {
+      await syncBookingPaymentLifecycleToCloud(confirmedBooking);
+    }
+  }
+
+  return {
+    ok: true,
+    booking: confirmedBooking,
+    message: alreadyDone
+      ? 'تم تأكيد التحويل المالي لهذا الحجز مسبقاً.'
+      : 'تم تأكيد التحويل المالي وتثبيت الحجز وإشعار الراكب بنجاح.',
+  };
+}
+
+/**
+ * Auto-cancels any awaiting_payment bookings whose deadline has passed without confirmed payment.
+ * Releases seats / full charter locks, writes an audit log entry, avoids duplicate/phantom ledger entries,
+ * and emits timeout notifications to both passenger and provider owner.
+ */
+export async function expireTimedOutMusafirBookings(
+  nowIsoOverride?: string,
+  options?: { skipCloudSync?: boolean },
+): Promise<{ expiredCount: number; expiredBookingIds: string[] }> {
+  const nowIso = nowIsoOverride || new Date().toISOString();
+  const nowMs = Date.parse(nowIso);
+  if (!Number.isFinite(nowMs)) return { expiredCount: 0, expiredBookingIds: [] };
+
+  const db = await openMusafirDb();
+  const expiredBookings: MusafirBooking[] = [];
+
+  const isExpired = (b: MusafirBooking) =>
+    b.status === 'awaiting_payment' &&
+    b.paymentStatus !== 'confirmed' &&
+    Boolean(b.paymentDeadlineAt) &&
+    Number.isFinite(Date.parse(b.paymentDeadlineAt!)) &&
+    nowMs >= Date.parse(b.paymentDeadlineAt!);
+
+  const applyTimeout = (
+    booking: MusafirBooking,
+    trip: MusafirTrip,
+    tripBookings: MusafirBooking[],
+    existingLedger: MusafirLedgerEntry[],
+  ) => {
+    const updatedTrip = clone(trip);
+    const activeParcels = tripBookings.filter(
+      (b) =>
+        b.id !== booking.id &&
+        b.kind === 'parcel' &&
+        b.status !== 'cancelled' &&
+        b.status !== 'rejected' &&
+        b.status !== 'cancelled_payment_timeout',
+    ).length;
+
+    if (booking.kind === 'parcel') {
+      updatedTrip.parcelCount = activeParcels;
+    } else if (booking.kind === 'full_vehicle') {
+      if (updatedTrip.fullCharterBookingId === booking.id) {
+        updatedTrip.fullCharterBookingId = undefined;
+      }
+      updatedTrip.seats = updatedTrip.seats.map((s) =>
+        s.reservedByBookingId === booking.id || s.status === 'charter_locked'
+          ? { ...s, status: 'available', reservedByBookingId: undefined, holdExpiresAt: undefined, channel: undefined }
+          : s,
+      );
+      updatedTrip.parcelCount = activeParcels;
+    } else {
+      updatedTrip.seats = updatedTrip.seats.map((s) =>
+        s.reservedByBookingId === booking.id || booking.seatNumbers.includes(s.seatNumber)
+          ? { ...s, status: 'available', reservedByBookingId: undefined, holdExpiresAt: undefined, channel: undefined }
+          : s,
+      );
+    }
+    updatedTrip.version = (trip.version ?? 1) + 1;
+    updatedTrip.updatedAt = nowIso;
+
+    const updatedBooking: MusafirBooking = {
+      ...booking,
+      status: 'cancelled_payment_timeout',
+      paymentStatus: 'timed_out',
+      cancelledReason: 'انتهت مهلة التحويل المالي دون تأكيد المكتب',
+      syncState: 'pending_sync',
+    };
+
+    const nextBookings = tripBookings.map((b) => (b.id === booking.id ? updatedBooking : b));
+    const manifest = buildManifestFromTripAndBookings(updatedTrip, nextBookings);
+
+    const auditEntry: MusafirAuditLogEntry = {
+      id: generateId('aud'),
+      tripId: trip.id,
+      bookingId: booking.id,
+      action: 'booking_cancelled_payment_timeout',
+      actorId: 'system_timeout',
+      actorLabel: 'نظام المهلة التلقائي',
+      summary: `إلغاء تلقائي للحجز (${booking.referenceCode}) لانتهاء مهلة التحويل المالي وتحرير المقاعد (${booking.seatNumbers.join('، ') || 'المركبة'}).`,
+      metadata: {
+        seatNumbers: booking.seatNumbers,
+        seatsTotal: trip.totalSeats,
+        preservedParcelsCount: activeParcels,
+      },
+      createdAt: nowIso,
+    };
+
+    // Only emit a reversal if a booking_charge actually existed — zero duplicate/phantom ledger entries!
+    const hasExistingCharge = existingLedger.some((e) => e.entryType === 'booking_charge');
+    const ownerUid = (booking.providerOwnerUid || trip.providerOwnerUid || trip.provider?.ownerUid || '').trim();
+    const reversalEntries = hasExistingCharge
+      ? buildBookingReversalLedgerEntries({
+          booking,
+          ownerUid,
+          reasonLabel: 'انتهاء مهلة التحويل المالي',
+          mode: 'cancel',
+          existingEntries: existingLedger,
+          actor: { uid: 'system_timeout', label: 'نظام المهلة التلقائي' },
+          createdAtIso: nowIso,
+        })
+      : [];
+
+    return { updatedTrip, updatedBooking, manifest, auditEntry, reversalEntries };
+  };
+
+  if (!db) {
+    ensureMemorySeeded();
+    const candidates = Array.from(memoryFallback.bookings.values()).filter(isExpired);
+    for (const bk of candidates) {
+      const trip = memoryFallback.trips.get(bk.tripId);
+      if (!trip) continue;
+      const tripBookings = Array.from(memoryFallback.bookings.values()).filter((b) => b.tripId === trip.id);
+      const existingLedger = Array.from(memoryFallback.ledgerEntries.values()).filter((e) => e.bookingId === bk.id);
+      const res = applyTimeout(bk, trip, tripBookings, existingLedger);
+      memoryFallback.trips.set(res.updatedTrip.id, clone(res.updatedTrip));
+      memoryFallback.bookings.set(res.updatedBooking.id, clone(res.updatedBooking));
+      memoryFallback.manifests.set(res.manifest.tripId, clone(res.manifest));
+      memoryFallback.auditLogs.set(res.auditEntry.id, clone(res.auditEntry));
+      for (const rev of res.reversalEntries) {
+        const exists = Array.from(memoryFallback.ledgerEntries.values()).some((x) => x.idempotencyKey === rev.idempotencyKey);
+        if (!exists) memoryFallback.ledgerEntries.set(rev.id, clone(rev));
+      }
+      expiredBookings.push(res.updatedBooking);
+    }
+  } else {
+    const allBookings = await getMusafirBookings();
+    const candidates = allBookings.filter(isExpired);
+    for (const bk of candidates) {
+      const updated = await new Promise<MusafirBooking | null>((resolve) => {
+        const tx = db.transaction(
+          [STORE_TRIPS, STORE_BOOKINGS, STORE_MANIFESTS, STORE_AUDIT_LOGS, STORE_LEDGER_ENTRIES],
+          'readwrite',
+        );
+        const bkStore = tx.objectStore(STORE_BOOKINGS);
+        const trStore = tx.objectStore(STORE_TRIPS);
+        const mnStore = tx.objectStore(STORE_MANIFESTS);
+        const audStore = tx.objectStore(STORE_AUDIT_LOGS);
+        const ledStore = tx.objectStore(STORE_LEDGER_ENTRIES);
+        let resultBk: MusafirBooking | null = null;
+
+        bkStore.get(bk.id).onsuccess = (ev) => {
+          const fresh = (ev.target as IDBRequest<MusafirBooking | undefined>).result;
+          if (!fresh || !isExpired(fresh)) return;
+          trStore.get(fresh.tripId).onsuccess = (tev) => {
+            const trip = (tev.target as IDBRequest<MusafirTrip | undefined>).result;
+            if (!trip) return;
+            bkStore.index('tripId').getAll(trip.id).onsuccess = (bev) => {
+              const tripBookings = (bev.target as IDBRequest<MusafirBooking[]>).result ?? [];
+              ledStore.index('bookingId').getAll(fresh.id).onsuccess = (lev) => {
+                const existingLedger = (lev.target as IDBRequest<MusafirLedgerEntry[]>).result ?? [];
+                const res = applyTimeout(fresh, trip, tripBookings, existingLedger);
+                trStore.put(res.updatedTrip);
+                bkStore.put(res.updatedBooking);
+                mnStore.put(res.manifest);
+                audStore.put(res.auditEntry);
+                for (const rev of res.reversalEntries) ledStore.put(rev);
+                resultBk = res.updatedBooking;
+              };
+            };
+          };
+        };
+
+        tx.oncomplete = () => resolve(resultBk);
+        tx.onerror = () => resolve(null);
+      });
+      if (updated) expiredBookings.push(updated);
+    }
+  }
+
+  for (const expired of expiredBookings) {
+    // Notify BOTH passenger and provider owner with deterministic IDs
+    void emitMusafirLifecycleNotification(
+      buildMusafirLifecycleNotificationMeta({
+        event: 'booking_timeout',
+        booking: expired,
+        senderUid: 'system_timeout',
+        senderName: 'منصة على وين',
+        recipientOverride: 'passenger',
+      }),
+    );
+    void emitMusafirLifecycleNotification(
+      buildMusafirLifecycleNotificationMeta({
+        event: 'booking_timeout',
+        booking: expired,
+        senderUid: 'system_timeout',
+        senderName: 'منصة على وين',
+        recipientOverride: 'provider',
+      }),
+    );
+    if (!options?.skipCloudSync && isBrowser()) {
+      await syncBookingPaymentLifecycleToCloud(expired);
+    }
+  }
+
+  return {
+    expiredCount: expiredBookings.length,
+    expiredBookingIds: expiredBookings.map((b) => b.id),
+  };
+}
+
+export type DeleteOrArchiveBookingResult = {
+  ok: boolean;
+  message: string;
+  auditEntry?: MusafirAuditLogEntry;
+};
+
+export async function deleteOrArchiveMusafirBooking(
+  bookingId: string,
+  mode: 'delete' | 'archive',
+  actor: MusafirActor,
+): Promise<DeleteOrArchiveBookingResult> {
+  const [bookings, trips] = await Promise.all([
+    getMusafirBookings(),
+    getMusafirTrips({ includeMockData: false, allowSeed: false }),
+  ]);
+  const booking = bookings.find((b) => b.id === bookingId);
+  const nowIso = new Date().toISOString();
+
+  if (!booking) {
+    return { ok: false, message: 'الحجز غير موجود أو تم حذفه مسبقاً.' };
+  }
+
+  if (mode === 'delete' && booking.financials?.settlementStatus === 'settled') {
+    return {
+      ok: false,
+      message: 'لا يمكن حذف حجز مقفل بتسوية مالية معتمدة نهائياً. يمكنك استخدام خيار «أرشفة / إلغاء».',
+    };
+  }
+
+  const trip = trips.find((t) => t.id === booking.tripId);
+  if (!trip) {
+    return { ok: false, message: 'الرحلة المرتبطة بالحجز غير موجودة.' };
+  }
+
+  const updatedTrip = clone(trip);
+  let restoredSeatsCount = 0;
+  if (booking.kind === 'parcel') {
+    updatedTrip.parcelCount = Math.max(0, Number(updatedTrip.parcelCount ?? 1) - 1);
+  } else if (booking.kind === 'full_vehicle') {
+    if (updatedTrip.fullCharterBookingId === booking.id) {
+      updatedTrip.fullCharterBookingId = undefined;
+    }
+    updatedTrip.seats = updatedTrip.seats.map((s) => {
+      if (s.reservedByBookingId === booking.id || s.status === 'charter_locked') {
+        restoredSeatsCount += 1;
+        return {
+          ...s,
+          status: 'available',
+          reservedByBookingId: undefined,
+          holdExpiresAt: undefined,
+          genderLock: undefined,
+          channel: undefined,
+        };
+      }
+      return s;
+    });
+  } else {
+    updatedTrip.seats = updatedTrip.seats.map((s) => {
+      if (s.reservedByBookingId === booking.id) {
+        restoredSeatsCount += 1;
+        return {
+          ...s,
+          status: 'available',
+          reservedByBookingId: undefined,
+          holdExpiresAt: undefined,
+          genderLock: undefined,
+          channel: undefined,
+        };
+      }
+      return s;
+    });
+  }
+  updatedTrip.version = (trip.version ?? 1) + 1;
+  updatedTrip.updatedAt = nowIso;
+
+  const auditEntry: MusafirAuditLogEntry = {
+    id: generateId('aud'),
+    tripId: trip.id,
+    bookingId: booking.id,
+    action: mode === 'delete' ? 'booking_deleted' : 'booking_archived',
+    actorId: actor.uid,
+    actorLabel: actor.label,
+    summary:
+      mode === 'delete'
+        ? `حذف نهائي للحجز (${booking.referenceCode}) وتحرير ${restoredSeatsCount} مقعد.`
+        : `أرشفة / إلغاء الحجز (${booking.referenceCode}) وتحرير ${restoredSeatsCount} مقعد.`,
+    createdAt: nowIso,
+  };
+
+  const outboxItem: MusafirOutboxItem = {
+    opId: generateId('op'),
+    idempotencyKey: `${booking.id}:${mode === 'delete' ? 'delete' : 'archive'}`,
+    type: mode === 'delete' ? 'delete_booking' : 'cancel_booking',
+    tripId: trip.id,
+    bookingId: booking.id,
+    expectedTripVersion: trip.version,
+    channel: booking.channel,
+    seatNumbers: booking.seatNumbers,
+    bookingKind: booking.kind,
+    payload: {
+      referenceCode: booking.referenceCode,
+      kind: booking.kind,
+      mode,
+    },
+    status: 'pending',
+    attempts: 0,
+    createdAt: nowIso,
+  };
+
+  const db = await openMusafirDb();
+  if (!db) {
+    ensureMemorySeeded();
+    memoryFallback.trips.set(updatedTrip.id, clone(updatedTrip));
+    if (mode === 'delete') {
+      memoryFallback.bookings.delete(booking.id);
+    } else {
+      memoryFallback.bookings.set(booking.id, { ...booking, status: 'cancelled', syncState: 'pending_sync' });
+    }
+    memoryFallback.auditLogs.set(auditEntry.id, clone(auditEntry));
+    memoryFallback.outbox.set(outboxItem.opId, clone(outboxItem));
+  } else {
+    const tx = db.transaction([STORE_TRIPS, STORE_BOOKINGS, STORE_AUDIT_LOGS, STORE_OUTBOX], 'readwrite');
+    tx.objectStore(STORE_TRIPS).put(clone(updatedTrip));
+    if (mode === 'delete') {
+      tx.objectStore(STORE_BOOKINGS).delete(booking.id);
+    } else {
+      tx.objectStore(STORE_BOOKINGS).put({ ...booking, status: 'cancelled', syncState: 'pending_sync' });
+    }
+    tx.objectStore(STORE_AUDIT_LOGS).put(clone(auditEntry));
+    tx.objectStore(STORE_OUTBOX).put(clone(outboxItem));
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  try {
+    await recordMusafirAuditLog(auditEntry);
+  } catch {
+    // ignore
+  }
+
+  return {
+    ok: true,
+    message: mode === 'delete' ? 'تم حذف الحجز بنجاح وتحرير المقاعد.' : 'تم أرشفة وإلغاء الحجز بنجاح.',
+    auditEntry,
+  };
+}
+
 
 
 

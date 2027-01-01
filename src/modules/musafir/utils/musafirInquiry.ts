@@ -181,3 +181,129 @@ export function countUnreadInquiriesForProvider(
     0,
   );
 }
+
+const ARABIC_PERSIAN_DIGIT_MAP: Record<string, string> = {
+  '٠': '0',
+  '١': '1',
+  '٢': '2',
+  '٣': '3',
+  '٤': '4',
+  '٥': '5',
+  '٦': '6',
+  '٧': '7',
+  '٨': '8',
+  '٩': '9',
+  '۰': '0',
+  '۱': '1',
+  '۲': '2',
+  '۳': '3',
+  '۴': '4',
+  '۵': '5',
+  '۶': '6',
+  '۷': '7',
+  '۸': '8',
+  '۹': '9',
+};
+
+function toLatinDigits(raw: string): string {
+  return raw.replace(/[٠-٩۰-۹]/g, (ch) => ARABIC_PERSIAN_DIGIT_MAP[ch] ?? ch);
+}
+
+/**
+ * Redacts full/inline phone numbers (7–15 digits, Arabic/Persian digits, +country codes, separators)
+ * from inquiry message previews before sending notifications, preventing pre-booking phone leakage.
+ */
+export function redactPhoneNumbersInPreview(rawText: string, maxLength = 140): string {
+  const normalized = toLatinDigits(rawText || '')
+    .trim()
+    .replace(/\s+/g, ' ');
+  if (!normalized) return '';
+  const redacted = normalized
+    .replace(/(?:\+|00)?\d(?:[\s\-().]*\d){6,14}/g, '[رقم مخفي]')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (redacted.length <= maxLength) return redacted;
+  return `${redacted.slice(0, Math.max(1, maxLength - 1)).trimEnd()}…`;
+}
+
+export function buildInquiryNotificationId(messageId: string): string {
+  const safe = sanitizeIdPart(messageId || 'msg', 'msg').slice(0, 118);
+  return `ntf_inq_${safe}`.slice(0, 128);
+}
+
+export interface MusafirInquiryNotificationMeta {
+  id: string;
+  recipientUid: string;
+  recipientRole: 'driver' | 'passenger';
+  senderUid: string;
+  senderName: string;
+  type: 'musafir_inquiry_message';
+  title: string;
+  body: string;
+  targetSection: 'musafir_inquiry_provider' | 'musafir_inquiry_customer';
+  targetEntityId: string;
+  inquiryThreadId: string;
+  tripId: string;
+  providerId: string;
+}
+
+/**
+ * Builds privacy-safe, idempotent notification payload for inquiry chat messages.
+ * Routes passenger messages -> providerOwnerUid, and provider replies -> thread.customerUid.
+ */
+export function buildInquiryNotificationMeta(
+  thread: Pick<
+    MusafirInquiryThread,
+    'id' | 'tripId' | 'providerId' | 'providerOwnerUid' | 'providerName' | 'customerUid' | 'customerName' | 'routeSummary'
+  >,
+  msg: Pick<MusafirInquiryMessage, 'messageId' | 'id' | 'senderRole' | 'senderUid' | 'senderLabel' | 'text'>,
+): MusafirInquiryNotificationMeta | null {
+  const isFromCustomer = msg.senderRole === 'customer';
+  const recipientUid = (isFromCustomer ? thread.providerOwnerUid : thread.customerUid || '').trim();
+  if (!recipientUid || !/^[a-zA-Z0-9_-]{2,128}$/.test(recipientUid)) {
+    return null;
+  }
+  if (isFromCustomer && !isLinkedProviderOwnerUid(recipientUid)) {
+    return null;
+  }
+
+  const routeLabel = (thread.routeSummary || 'رحلة مسافر').trim().slice(0, 48);
+  const senderName = (
+    (isFromCustomer ? thread.customerName || msg.senderLabel : thread.providerName || msg.senderLabel) ||
+    (isFromCustomer ? 'مسافر' : 'مكتب السفريات')
+  )
+    .trim()
+    .slice(0, 100);
+
+  const preview = redactPhoneNumbersInPreview(msg.text, 140);
+  const title = (
+    isFromCustomer
+      ? `استفسار جديد: ${routeLabel}`
+      : `رد من ${thread.providerName || 'مكتب السفريات'}`
+  ).slice(0, 120);
+  const body = (
+    preview.length >= 2
+      ? preview
+      : isFromCustomer
+      ? 'لديك رسالة استفسار جديدة قبل تأكيد الحجز.'
+      : 'لديك رد جديد على استفسار رحلتك.'
+  ).slice(0, 480);
+
+  const rawMsgKey = (msg.messageId || msg.id || `${thread.id}_msg`).trim();
+  return {
+    id: buildInquiryNotificationId(rawMsgKey),
+    recipientUid,
+    recipientRole: isFromCustomer ? 'driver' : 'passenger',
+    senderUid: (msg.senderUid || '').trim(),
+    senderName: senderName || 'منصة على وين',
+    type: 'musafir_inquiry_message',
+    title: title.length >= 2 ? title : 'استفسار رحلة — مسافر',
+    body,
+    targetSection: isFromCustomer ? 'musafir_inquiry_provider' : 'musafir_inquiry_customer',
+    targetEntityId: thread.id,
+    inquiryThreadId: thread.id,
+    tripId: thread.tripId,
+    providerId: thread.providerId,
+  };
+}
+

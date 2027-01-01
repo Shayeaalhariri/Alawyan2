@@ -173,6 +173,13 @@ function AppContent() {
   const isOnline = useOnlineStatus();
   const { theme, toggleTheme } = useTheme();
   const { tripMode, setTripMode, bannerDismissed, dismissBanner } = useMusafirTripMode();
+  const [musafirDeepLink, setMusafirDeepLink] = useState<{
+    targetRole: 'customer' | 'provider';
+    threadId: string;
+    bookingId?: string;
+    openSection?: 'inquiry' | 'orders' | 'bookings';
+    nonce: number;
+  } | null>(null);
 
   const [authReady, setAuthReady] = useState(false);
   const [bootRetryKey, setBootRetryKey] = useState(0);
@@ -554,6 +561,31 @@ function AppContent() {
 
   const handleNavigateFromNotification = useCallback(
     (targetSection: string, targetEntityId?: string) => {
+      if (
+        targetSection === 'musafir_inquiry_provider' ||
+        targetSection === 'musafir_inquiry_customer' ||
+        targetSection === 'musafir_inquiry'
+      ) {
+        setTripMode('musafir');
+        setMusafirDeepLink({
+          targetRole: targetSection === 'musafir_inquiry_provider' ? 'provider' : 'customer',
+          threadId: targetEntityId || '',
+          openSection: 'inquiry',
+          nonce: Date.now(),
+        });
+        return;
+      }
+      if (targetSection === 'musafir_orders' || targetSection === 'musafir_bookings') {
+        setTripMode('musafir');
+        setMusafirDeepLink({
+          targetRole: targetSection === 'musafir_orders' ? 'provider' : 'customer',
+          threadId: '',
+          bookingId: targetEntityId || '',
+          openSection: targetSection === 'musafir_orders' ? 'orders' : 'bookings',
+          nonce: Date.now(),
+        });
+        return;
+      }
       const validSections: NavSection[] = [
         'map',
         'buses',
@@ -582,7 +614,7 @@ function AppContent() {
         }
       }
     },
-    []
+    [setTripMode]
   );
 
   const unreadAdminNotesCount = useUnreadAdminNotesCount(profile);
@@ -1125,6 +1157,8 @@ function AppContent() {
                 phone: profile.phone,
               }}
               isOnline={isOnline}
+              initialInquiryTarget={musafirDeepLink}
+              onConsumeInquiryTarget={() => setMusafirDeepLink(null)}
               onSwitchToLocal={() => setTripMode('local')}
             />
           </Suspense>
