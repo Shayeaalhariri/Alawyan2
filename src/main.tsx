@@ -47,46 +47,39 @@ createRoot(document.getElementById('root')!).render(
   </ErrorBoundary>
 );
 
-// Defensively register & update Service Worker without losing local IndexedDB data
+// Register Service Worker only in production; in dev, clean up any previously installed dev SW
+// so skipWaiting/controllerchange cannot abort active Firestore WebChannel connections.
 if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
-  try {
-    let refreshing = false;
-    navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (refreshing) return;
-      if (safeSession.get(SW_RELOAD_GUARD_KEY) === '1') {
-        logSwDebug('controllerchange skipped (already reloaded once this session)');
-        return;
-      }
-      if (!safeSession.set(SW_RELOAD_GUARD_KEY, '1')) {
-        // Storage restricted (e.g. WhatsApp/Android WebView): do not auto-reload to avoid loops
-        return;
-      }
-      refreshing = true;
-      window.location.reload();
-    });
-
-    registerSW({
-      immediate: true,
-      onRegisteredSW(_swUrl, registration) {
-        if (!registration) return;
-        safeSession.remove(SW_RELOAD_GUARD_KEY);
-        if (navigator.onLine) {
-          registration.update().catch((err) => logSwDebug('initial update failed', err));
-        }
-        window.setInterval(() => {
+  if (import.meta.env.DEV) {
+    navigator.serviceWorker
+      .getRegistrations()
+      .then((regs) => Promise.all(regs.map((r) => r.unregister())))
+      .catch((err) => logSwDebug('dev SW cleanup skipped', err));
+  } else {
+    try {
+      registerSW({
+        immediate: true,
+        onRegisteredSW(_swUrl, registration) {
+          if (!registration) return;
+          safeSession.remove(SW_RELOAD_GUARD_KEY);
           if (navigator.onLine) {
-            registration.update().catch((err) => logSwDebug('periodic update failed', err));
+            registration.update().catch((err) => logSwDebug('initial update failed', err));
           }
-        }, 30 * 60 * 1000);
-      },
-      onNeedRefresh() {
-        // Auto-update activates seamlessly via registerType: 'autoUpdate'
-      },
-      onRegisterError(err) {
-        logSwDebug('registerSW error', err);
-      },
-    });
-  } catch (err) {
-    logSwDebug('Service Worker setup skipped', err);
+          window.setInterval(() => {
+            if (navigator.onLine) {
+              registration.update().catch((err) => logSwDebug('periodic update failed', err));
+            }
+          }, 30 * 60 * 1000);
+        },
+        onNeedRefresh() {
+          // Auto-update activates seamlessly on next navigation
+        },
+        onRegisterError(err) {
+          logSwDebug('registerSW error', err);
+        },
+      });
+    } catch (err) {
+      logSwDebug('Service Worker setup skipped', err);
+    }
   }
 }

@@ -103,10 +103,36 @@ export function shouldShowMockMusafirTrips(params: {
   isProduction: boolean;
   hasRealTrips: boolean;
   sandboxExplicitlyEnabled: boolean;
+  autoMockSuppressed?: boolean;
 }): boolean {
   if (params.hasRealTrips) return false;
   if (params.sandboxExplicitlyEnabled) return true;
+  if (params.autoMockSuppressed) return false;
   return !params.isProduction;
+}
+
+const MUSAFIR_HIDE_MOCK_STORAGE_KEY = 'alawayn_musafir_hide_mock_v1';
+
+export function readMusafirHideMockFlag(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(MUSAFIR_HIDE_MOCK_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function persistMusafirHideMockFlag(hidden: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (hidden) {
+      window.localStorage.setItem(MUSAFIR_HIDE_MOCK_STORAGE_KEY, '1');
+    } else {
+      window.localStorage.removeItem(MUSAFIR_HIDE_MOCK_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
 }
 
 export function isMusafirProductionEnv(): boolean {
@@ -359,23 +385,31 @@ async function getIsolatedProviderAuth() {
   return { providerApp, providerAuth, authMod, config: configMod.default };
 }
 
-async function getIsolatedProviderFirestore() {
+let cachedProviderDb: unknown = null;
+
+export async function getIsolatedProviderFirestore() {
   const [{ providerApp, providerAuth, config }, firestoreMod] = await Promise.all([
     getIsolatedProviderAuth(),
     import('firebase/firestore'),
   ]);
   let providerDb: ReturnType<typeof firestoreMod.getFirestore>;
-  try {
-    providerDb = firestoreMod.initializeFirestore(
-      providerApp,
-      {
-        experimentalForceLongPolling: true,
-        ignoreUndefinedProperties: true,
-      },
-      config.firestoreDatabaseId,
-    );
-  } catch {
-    providerDb = firestoreMod.getFirestore(providerApp, config.firestoreDatabaseId);
+  if (cachedProviderDb) {
+    providerDb = cachedProviderDb as ReturnType<typeof firestoreMod.getFirestore>;
+  } else {
+    try {
+      providerDb = firestoreMod.initializeFirestore(
+        providerApp,
+        {
+          experimentalAutoDetectLongPolling: true,
+          experimentalLongPollingOptions: { timeoutSeconds: 20 },
+          ignoreUndefinedProperties: true,
+        },
+        config.firestoreDatabaseId,
+      );
+    } catch {
+      providerDb = firestoreMod.getFirestore(providerApp, config.firestoreDatabaseId);
+    }
+    cachedProviderDb = providerDb;
   }
   return { providerDb, providerAuth, firestoreMod };
 }
@@ -1074,6 +1108,8 @@ export interface CloudTripsFetchResult {
   trips: MusafirTrip[];
   permissionDenied: boolean;
   offline: boolean;
+  publicQueryOk?: boolean;
+  ownQueryOk?: boolean;
 }
 
 function mapCloudTripDocToMusafirTrip(
@@ -1170,7 +1206,21 @@ function mapCloudTripDocToMusafirTrip(
     fullCharterBookingId:
       typeof data.fullCharterBookingId === 'string' ? data.fullCharterBookingId : undefined,
     parcelCount: Number(data.parcelCount ?? 0),
-    publicationStatus: data.isPublished === false ? 'paused' : 'published',
+    publicationStatus:
+      data.publicationStatus === 'archived'
+        ? 'archived'
+        : data.isPublished === false
+          ? 'paused'
+          : 'published',
+    archivedAt:
+      typeof data.archivedAt === 'string' && data.archivedAt.trim()
+        ? data.archivedAt.trim()
+        : undefined,
+    orphanedProvider: data.orphanedProvider === true ? true : undefined,
+    orphanedAt:
+      typeof data.orphanedAt === 'string' && data.orphanedAt.trim()
+        ? data.orphanedAt.trim()
+        : undefined,
     dataSource: 'cloud',
     cloudSyncStatus: 'synced',
     updatedAt,
@@ -1209,6 +1259,8 @@ export async function fetchPublishedCloudMusafirTrips(
 
     const tripMap = new Map<string, MusafirTrip>();
     let anyQueryOk = false;
+    let publicQueryOk = false;
+    let ownQueryOk = false;
     let sawPermDenied = false;
 
     try {
@@ -1217,8 +1269,18 @@ export async function fetchPublishedCloudMusafirTrips(
         firestore.where('isPublished', '==', true),
         firestore.limit(50),
       );
-      const snap = await firestore.getDocs(publicQ);
+      let snap;
+      try {
+        snap = await firestore.getDocsFromServer(publicQ);
+      } catch (serverErr) {
+        const sMsg = serverErr instanceof Error ? serverErr.message.toLowerCase() : String(serverErr).toLowerCase();
+        if (sMsg.includes('permission-denied') || sMsg.includes('missing or insufficient permissions')) {
+          throw serverErr;
+        }
+        snap = await firestore.getDocs(publicQ);
+      }
       anyQueryOk = true;
+      publicQueryOk = true;
       for (const d of snap.docs) {
         const mapped = mapCloudTripDocToMusafirTrip(
           d.id,
@@ -1248,8 +1310,14 @@ export async function fetchPublishedCloudMusafirTrips(
             providerCtx.firestoreMod.where('ownerUid', '==', requestedOwnerUid),
             providerCtx.firestoreMod.limit(50),
           );
-          const ownSnap = await providerCtx.firestoreMod.getDocs(ownQ);
+          let ownSnap;
+          try {
+            ownSnap = await providerCtx.firestoreMod.getDocsFromServer(ownQ);
+          } catch {
+            ownSnap = await providerCtx.firestoreMod.getDocs(ownQ);
+          }
           anyQueryOk = true;
+          ownQueryOk = true;
           for (const d of ownSnap.docs) {
             const mapped = mapCloudTripDocToMusafirTrip(
               d.id,
@@ -1272,6 +1340,8 @@ export async function fetchPublishedCloudMusafirTrips(
         trips: [],
         permissionDenied: sawPermDenied,
         offline: !sawPermDenied,
+        publicQueryOk: false,
+        ownQueryOk: false,
       };
     }
 
@@ -1280,6 +1350,8 @@ export async function fetchPublishedCloudMusafirTrips(
       trips: Array.from(tripMap.values()),
       permissionDenied: false,
       offline: false,
+      publicQueryOk,
+      ownQueryOk,
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
@@ -1506,6 +1578,30 @@ function mapCloudBookingDocToMusafirBooking(
           (b) => b && typeof b === 'object' && typeof b.bankName === 'string' && typeof b.accountNumber === 'string',
         )
       : undefined,
+    isArchived: data.isArchived === true ? true : undefined,
+    archivedAt:
+      typeof data.archivedAt === 'string' && data.archivedAt.trim()
+        ? data.archivedAt.trim()
+        : undefined,
+    archivedBy:
+      typeof data.archivedBy === 'string' && data.archivedBy.trim()
+        ? data.archivedBy.trim()
+        : undefined,
+    orphanedProvider: data.orphanedProvider === true ? true : undefined,
+    providerLifecycleStatus:
+      data.providerLifecycleStatus === 'orphaned_provider'
+        ? 'orphaned_provider'
+        : data.providerLifecycleStatus === 'active'
+          ? 'active'
+          : undefined,
+    orphanedAt:
+      typeof data.orphanedAt === 'string' && data.orphanedAt.trim()
+        ? data.orphanedAt.trim()
+        : undefined,
+    orphanedReason:
+      typeof data.orphanedReason === 'string' && data.orphanedReason.trim()
+        ? data.orphanedReason.trim()
+        : undefined,
   };
 }
 
@@ -1559,7 +1655,16 @@ export async function fetchCloudMusafirBookingsForProvider(
           providerCtx.firestoreMod.where('providerOwnerUid', '==', requestedOwnerUid),
           providerCtx.firestoreMod.limit(100),
         );
-        const snap = await providerCtx.firestoreMod.getDocs(q);
+        let snap;
+        try {
+          snap = await providerCtx.firestoreMod.getDocsFromServer(q);
+        } catch (serverErr) {
+          const sMsg = serverErr instanceof Error ? serverErr.message.toLowerCase() : String(serverErr).toLowerCase();
+          if (sMsg.includes('permission-denied') || sMsg.includes('missing or insufficient permissions')) {
+            throw serverErr;
+          }
+          snap = await providerCtx.firestoreMod.getDocs(q);
+        }
         anyQueryOk = true;
         sawIsolated = true;
         for (const d of snap.docs) {
@@ -1613,7 +1718,16 @@ export async function fetchCloudMusafirBookingsForProvider(
               firestore.collection(db, 'musafirBookings'),
               firestore.limit(100),
             );
-      const snap = await firestore.getDocs(q);
+      let snap;
+      try {
+        snap = await firestore.getDocsFromServer(q);
+      } catch (serverErr) {
+        const sMsg = serverErr instanceof Error ? serverErr.message.toLowerCase() : String(serverErr).toLowerCase();
+        if (sMsg.includes('permission-denied') || sMsg.includes('missing or insufficient permissions')) {
+          throw serverErr;
+        }
+        snap = await firestore.getDocs(q);
+      }
       anyQueryOk = true;
       sawPrimary = true;
       for (const d of snap.docs) {
@@ -1669,6 +1783,108 @@ export async function fetchCloudMusafirBookingsForProvider(
           ? 'isolated_provider_auth'
           : 'primary_auth',
   };
+}
+
+/**
+ * Fetches cloud musafirBookings created by the currently signed-in passenger
+ * directly from Firestore server (`where('bookedByUserId', '==', uid)`),
+ * matching firestore.rules allow list guards without storing bookings locally.
+ */
+export async function fetchCloudMusafirBookingsForPassenger(
+  knownProviders: MusafirProvider[],
+  knownTrips: MusafirTrip[],
+): Promise<CloudBookingsFetchResult> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return {
+      ok: false,
+      bookings: [],
+      permissionDenied: false,
+      offline: true,
+      errorMessage: 'أوفلاين — تعذّر جلب حجوزاتك من الخادم حالياً.',
+      source: 'none',
+    };
+  }
+
+  try {
+    const [{ auth, db }, firestore] = await Promise.all([
+      import('../../../lib/firebase'),
+      import('firebase/firestore'),
+    ]);
+    const uid = auth.currentUser?.uid?.trim() ?? '';
+    if (!uid) {
+      return {
+        ok: false,
+        bookings: [],
+        permissionDenied: false,
+        offline: false,
+        source: 'none',
+      };
+    }
+
+    const tripById = new Map<string, MusafirTrip>();
+    for (const t of knownTrips) tripById.set(t.id, t);
+    const providerById = new Map<string, MusafirProvider>();
+    const providerByOwner = new Map<string, MusafirProvider>();
+    for (const p of knownProviders) {
+      if (p.id.trim()) providerById.set(p.id.trim(), p);
+      if (p.ownerUid.trim()) providerByOwner.set(p.ownerUid.trim(), p);
+    }
+
+    const q = firestore.query(
+      firestore.collection(db, 'musafirBookings'),
+      firestore.where('bookedByUserId', '==', uid),
+      firestore.limit(100),
+    );
+    let snap;
+    try {
+      snap = await firestore.getDocsFromServer(q);
+    } catch (serverErr) {
+      const sMsg =
+        serverErr instanceof Error
+          ? serverErr.message.toLowerCase()
+          : String(serverErr).toLowerCase();
+      if (
+        sMsg.includes('permission-denied') ||
+        sMsg.includes('missing or insufficient permissions')
+      ) {
+        throw serverErr;
+      }
+      snap = await firestore.getDocs(q);
+    }
+
+    const bookings = snap.docs
+      .map((d) =>
+        mapCloudBookingDocToMusafirBooking(
+          d.id,
+          d.data() as Record<string, unknown>,
+          tripById,
+          providerById,
+          providerByOwner,
+        ),
+      )
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    return {
+      ok: true,
+      bookings,
+      permissionDenied: false,
+      offline: false,
+      source: 'primary_auth',
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const lower = msg.toLowerCase();
+    return {
+      ok: false,
+      bookings: [],
+      permissionDenied:
+        lower.includes('permission-denied') ||
+        lower.includes('missing or insufficient permissions'),
+      offline: false,
+      errorMessage: msg,
+      source: 'none',
+    };
+  }
 }
 
 export const MUSAFIR_SUPER_ADMIN_EMAIL = 'eng.shayea@gmail.com';
@@ -2917,6 +3133,225 @@ export async function syncPassengerTransferToCloud(
     return { ok: false, code: 'ERROR', message: raw };
   }
 }
+
+export interface CloudOrphanSyncResult {
+  archivedTripsCount: number;
+  updatedBookingsCount: number;
+  failedCount: number;
+}
+
+/**
+ * Best-effort admin cloud update when a provider is deleted or orphaned records are cleaned.
+ * - Archives trips on Firestore (`isPublished: false`, `publicationStatus: 'archived'`, `orphanedProvider: true`).
+ * - Updates bookings on Firestore using Action F (`orphaned_provider` / archive fields) without touching financials.
+ */
+export async function syncOrphanedTripsAndBookingsToCloud(params: {
+  tripIdsToArchive: string[];
+  bookingsToUpdate: Array<{
+    id: string;
+    isArchived?: boolean;
+    archivedAt?: string;
+    archivedBy?: string;
+    orphanedAt: string;
+    orphanedReason: string;
+  }>;
+}): Promise<CloudOrphanSyncResult> {
+  const result: CloudOrphanSyncResult = {
+    archivedTripsCount: 0,
+    updatedBookingsCount: 0,
+    failedCount: 0,
+  };
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return result;
+  }
+  if (!params.tripIdsToArchive.length && !params.bookingsToUpdate.length) {
+    return result;
+  }
+  try {
+    const [{ db, auth }, firestore] = await Promise.all([
+      import('../../../lib/firebase'),
+      import('firebase/firestore'),
+    ]);
+    if (!auth.currentUser) {
+      return result;
+    }
+    const nowIso = new Date().toISOString();
+
+    for (const tripId of params.tripIdsToArchive) {
+      if (!tripId) continue;
+      try {
+        await firestore.updateDoc(firestore.doc(db, 'musafirTrips', tripId), {
+          isPublished: false,
+          publicationStatus: 'archived',
+          archivedAt: nowIso,
+          orphanedProvider: true,
+          orphanedAt: nowIso,
+          updatedAt: firestore.serverTimestamp(),
+        });
+        result.archivedTripsCount += 1;
+      } catch {
+        result.failedCount += 1;
+      }
+    }
+
+    for (const bk of params.bookingsToUpdate) {
+      if (!bk.id) continue;
+      try {
+        const payload: Record<string, unknown> = {
+          orphanedProvider: true,
+          providerLifecycleStatus: 'orphaned_provider',
+          orphanedAt: bk.orphanedAt || nowIso,
+          orphanedReason: (bk.orphanedReason || 'حذف المكتب المرتبط').slice(0, 300),
+          updatedAt: firestore.serverTimestamp(),
+        };
+        if (bk.isArchived) {
+          payload.isArchived = true;
+          payload.archivedAt = bk.archivedAt || nowIso;
+          payload.archivedBy = bk.archivedBy || auth.currentUser.uid;
+        }
+        await firestore.updateDoc(firestore.doc(db, 'musafirBookings', bk.id), payload);
+        result.updatedBookingsCount += 1;
+      } catch {
+        result.failedCount += 1;
+      }
+    }
+  } catch {
+    // non-fatal best-effort cloud sync
+  }
+  return result;
+}
+
+export interface DeleteAllCloudTripsResult {
+  ok: boolean;
+  deletedCount: number;
+  failedCount: number;
+  errorMessage?: string;
+}
+
+/**
+ * Admin-only bounded batch delete of all documents in Firestore `musafirTrips`.
+ * Uses `limit(100)` per loop iteration (max 10 iterations) to respect Firestore quotas.
+ */
+export async function deleteAllMusafirTripsFromCloud(): Promise<DeleteAllCloudTripsResult> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return {
+      ok: false,
+      deletedCount: 0,
+      failedCount: 0,
+      errorMessage: 'الجهاز غير متصل بالإنترنت — تم الحذف محلياً فقط.',
+    };
+  }
+  try {
+    const [{ db, auth }, firestore] = await Promise.all([
+      import('../../../lib/firebase'),
+      import('firebase/firestore'),
+    ]);
+    if (!auth.currentUser) {
+      return {
+        ok: false,
+        deletedCount: 0,
+        failedCount: 0,
+        errorMessage: 'يرجى تسجيل دخول المسؤول (الأدمن) لحذف الرحلات من السحابة.',
+      };
+    }
+
+    let deletedCount = 0;
+    let failedCount = 0;
+    const maxBatches = 10;
+
+    for (let i = 0; i < maxBatches; i += 1) {
+      const q = firestore.query(
+        firestore.collection(db, 'musafirTrips'),
+        firestore.limit(100),
+      );
+      const snap = await firestore.getDocs(q);
+      if (snap.empty) break;
+
+      const batch = firestore.writeBatch(db);
+      for (const docSnap of snap.docs) {
+        batch.delete(docSnap.ref);
+      }
+      try {
+        await batch.commit();
+        deletedCount += snap.size;
+      } catch {
+        for (const docSnap of snap.docs) {
+          try {
+            await firestore.deleteDoc(docSnap.ref);
+            deletedCount += 1;
+          } catch {
+            failedCount += 1;
+          }
+        }
+        break;
+      }
+
+      if (snap.size < 100) break;
+    }
+
+    return {
+      ok: failedCount === 0,
+      deletedCount,
+      failedCount,
+      errorMessage:
+        failedCount > 0 ? `تعذّر حذف ${failedCount} رحلة من السحابة (تحقّق من صلاحيات المسؤول).` : undefined,
+    };
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err ?? '');
+    const lower = raw.toLowerCase();
+    return {
+      ok: false,
+      deletedCount: 0,
+      failedCount: 0,
+      errorMessage:
+        lower.includes('permission-denied') || lower.includes('missing or insufficient permissions')
+          ? 'رفضت قواعد السحابة حذف الرحلات — تأكد من تسجيل الدخول بحساب المسؤول (الأدمن).'
+          : `تعذّر حذف الرحلات من السحابة (${raw || 'خطأ غير معروف'}).`,
+    };
+  }
+}
+
+/**
+ * Admin-only single trip delete in Firestore `musafirTrips/{tripId}`.
+ * Works even if the trip has no linked providerOwnerUid (relying on `isMusafirAdmin()` in firestore.rules).
+ */
+export async function deleteSingleMusafirTripFromCloud(
+  tripId: string,
+): Promise<{ ok: boolean; errorMessage?: string }> {
+  const cleanId = tripId.trim();
+  if (!cleanId) return { ok: true };
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return {
+      ok: false,
+      errorMessage: 'الجهاز غير متصل بالإنترنت — حُذفت الرحلة محلياً فقط.',
+    };
+  }
+  try {
+    const [{ db, auth }, firestore] = await Promise.all([
+      import('../../../lib/firebase'),
+      import('firebase/firestore'),
+    ]);
+    if (!auth.currentUser) {
+      return {
+        ok: false,
+        errorMessage: 'يرجى تسجيل دخول المسؤول (الأدمن) لحذف الرحلة من السحابة.',
+      };
+    }
+    await firestore.deleteDoc(firestore.doc(db, 'musafirTrips', cleanId));
+    return { ok: true };
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err ?? '');
+    const lower = raw.toLowerCase();
+    return {
+      ok: false,
+      errorMessage:
+        lower.includes('permission-denied') || lower.includes('missing or insufficient permissions')
+          ? 'رفضت قواعد السحابة حذف الرحلة — تأكد من تسجيل الدخول بحساب المسؤول (الأدمن).'
+          : `تعذّر حذف الرحلة من السحابة (${raw || 'خطأ غير معروف'}).`,
+    };
+  }
+}
+
 
 
 

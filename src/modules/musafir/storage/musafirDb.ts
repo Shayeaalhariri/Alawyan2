@@ -99,6 +99,9 @@ const STORE_TRIPS = 'trips';
 const STORE_BOOKINGS = 'bookings';
 const STORE_MANIFESTS = 'manifests';
 const STORE_META = 'meta';
+const META_DELETED_PROVIDER_IDS = 'deleted_provider_ids';
+const META_ADMIN_BOOKING_DIAGNOSTICS = 'admin_booking_failure_diagnostics';
+const META_DISMISSED_BOOKING_IDS = 'passenger_dismissed_booking_ids';
 const STORE_AUDIT_LOGS = 'audit_logs';
 const STORE_OUTBOX = 'outbox';
 const STORE_PROVIDERS = 'providers';
@@ -699,6 +702,7 @@ function applyAtomicBookingTransition(
     seatCount: bookingSeatCount,
     collectedBy,
     isNegotiationPending: isNegotiation,
+    settlementStatusOverride: 'unsettled',
   });
 
   const sanitizedDocuments = sanitizeBookingDocumentsMap(input.travelDocuments);
@@ -718,8 +722,12 @@ function applyAtomicBookingTransition(
     passenger: input.kind === 'parcel' ? undefined : clone(input.passenger),
     shipment: input.kind === 'parcel' ? clone(input.shipment) : undefined,
     offeredNegotiationAmount: isNegotiation ? input.offeredNegotiationAmount : undefined,
-    financials,
+    financials: {
+      ...financials,
+      settlementStatus: 'unsettled',
+    },
     status: isNegotiation ? 'pending_negotiation' : 'confirmed',
+    paymentStatus: 'unpaid',
     routeSummary: `${getCityNameAr(trip.originCityId)} ← ${getCityNameAr(trip.destinationCityId)}`,
     departureDate: trip.departureDate,
     departureTime: trip.departureTime,
@@ -793,6 +801,7 @@ function applyAtomicBookingTransition(
       shipment: booking.shipment ?? null,
       financials: booking.financials,
       status: booking.status,
+      paymentStatus: booking.paymentStatus ?? 'unpaid',
       bookedByUserId: booking.bookedByUserId,
       bookedByLabel: booking.bookedByLabel,
       documents: sanitizedDocuments ?? null,
@@ -891,9 +900,15 @@ export async function getMusafirBookings(): Promise<MusafirBooking[]> {
  * Persists cloud-fetched musafirBookings into local IndexedDB without overwriting
  * records that have unsynced local edits (local_only / pending_sync / conflict).
  */
-export async function upsertCloudMusafirBookings(cloudBookings: MusafirBooking[]): Promise<number> {
+export async function upsertCloudMusafirBookings(
+  cloudBookings: MusafirBooking[],
+  options?: { deletedProviderIds?: string[] },
+): Promise<number> {
   if (cloudBookings.length === 0) return 0;
   const db = await openMusafirDb();
+  const deletedProviderIdSet = new Set(
+    (options?.deletedProviderIds ?? []).map((id) => id.trim()).filter(Boolean),
+  );
   let written = 0;
 
   if (!db) {
@@ -921,6 +936,21 @@ export async function upsertCloudMusafirBookings(cloudBookings: MusafirBooking[]
     if (existing && existing.syncState !== 'synced') {
       continue;
     }
+    const cleanProvId = (cb.providerId ?? '').trim();
+    const isExplicitlyDeletedOrCloudOrphan =
+      cb.orphanedProvider === true ||
+      cb.providerLifecycleStatus === 'orphaned_provider' ||
+      (Boolean(cleanProvId) && deletedProviderIdSet.has(cleanProvId));
+    const preserveOrphaned = Boolean(
+      isExplicitlyDeletedOrCloudOrphan ||
+        (existing &&
+          (existing.orphanedProvider || existing.providerLifecycleStatus === 'orphaned_provider') &&
+          existing.orphanedReason &&
+          existing.orphanedReason !== 'مكتب محذوف'),
+    );
+    const preserveArchived = Boolean(
+      cb.isArchived || (existing?.isArchived && (preserveOrphaned || Boolean(existing.archivedBy))),
+    );
     toWrite.push({
       ...existing,
       ...cb,
@@ -928,9 +958,34 @@ export async function upsertCloudMusafirBookings(cloudBookings: MusafirBooking[]
       departureDate: cb.departureDate || existing?.departureDate || '',
       departureTime: cb.departureTime || existing?.departureTime || '',
       vehicleLabel: cb.vehicleLabel || existing?.vehicleLabel || '',
+      ...(preserveOrphaned
+        ? {
+            orphanedProvider: true,
+            providerLifecycleStatus: 'orphaned_provider' as const,
+            orphanedAt: cb.orphanedAt ?? existing?.orphanedAt,
+            orphanedReason: cb.orphanedReason ?? existing?.orphanedReason,
+          }
+        : {
+            orphanedProvider: undefined,
+            providerLifecycleStatus: undefined,
+            orphanedAt: undefined,
+            orphanedReason: undefined,
+          }),
+      ...(preserveArchived
+        ? {
+            isArchived: true,
+            archivedAt: cb.archivedAt ?? existing?.archivedAt,
+            archivedBy: cb.archivedBy ?? existing?.archivedBy,
+          }
+        : {
+            isArchived: undefined,
+            archivedAt: undefined,
+            archivedBy: undefined,
+          }),
       syncState: 'synced',
       lastSyncError: undefined,
     });
+    written += 1;
   }
 
   if (toWrite.length === 0) return 0;
@@ -1133,11 +1188,54 @@ export async function cacheCloudMusafirTrips(cloudTrips: MusafirTrip[]): Promise
         if (existing && (existing.version ?? 1) > (incoming.version ?? 1)) {
           return;
         }
+        if (existing?.orphanedProvider || existing?.publicationStatus === 'archived') {
+          store.put(
+            clone({
+              ...incoming,
+              publicationStatus: 'archived',
+              archivedAt: incoming.archivedAt ?? existing.archivedAt,
+              orphanedProvider: existing.orphanedProvider || incoming.orphanedProvider,
+              orphanedAt: incoming.orphanedAt ?? existing.orphanedAt,
+            }),
+          );
+          return;
+        }
         store.put(clone(incoming));
       };
     }
     tx.oncomplete = () => resolve();
     tx.onerror = () => resolve();
+  });
+}
+
+/**
+ * Removes locally cached trips that no longer exist in Firestore (e.g. deleted by admin on another device/session).
+ * Never touches STORE_LEDGER_ENTRIES or STORE_BOOKINGS.
+ */
+export async function pruneRemovedCloudMusafirTrips(tripIds: string[]): Promise<number> {
+  const cleaned = Array.from(new Set(tripIds.map((id) => id.trim()).filter(Boolean)));
+  if (cleaned.length === 0) return 0;
+
+  const db = await openMusafirDb();
+  if (!db) {
+    let removed = 0;
+    for (const id of cleaned) {
+      if (memoryFallback.trips.delete(id)) removed += 1;
+      memoryFallback.manifests.delete(id);
+    }
+    return removed;
+  }
+
+  return await new Promise<number>((resolve) => {
+    const tx = db.transaction([STORE_TRIPS, STORE_MANIFESTS], 'readwrite');
+    const tripsStore = tx.objectStore(STORE_TRIPS);
+    const manifestsStore = tx.objectStore(STORE_MANIFESTS);
+    for (const id of cleaned) {
+      tripsStore.delete(id);
+      manifestsStore.delete(id);
+    }
+    tx.oncomplete = () => resolve(cleaned.length);
+    tx.onerror = () => resolve(0);
   });
 }
 
@@ -1350,27 +1448,33 @@ export async function cancelMusafirBooking(
 
   const applyCancel = (
     booking: MusafirBooking,
-    trip: MusafirTrip,
+    trip: MusafirTrip | undefined,
     tripBookings: MusafirBooking[],
     existingBookingLedgerEntries: MusafirLedgerEntry[],
+    bookingOutboxItems: MusafirOutboxItem[],
   ): {
-    updatedTrip: MusafirTrip;
-    updatedBooking: MusafirBooking;
-    manifest: MusafirManifest;
+    updatedTrip?: MusafirTrip;
+    updatedBooking?: MusafirBooking;
+    deleteLocalBookingRecord: boolean;
+    outboxIdsToDelete: string[];
+    tempDocFileKeysToDelete: string[];
+    manifest?: MusafirManifest;
     auditEntry: MusafirAuditLogEntry;
-    outboxItem: MusafirOutboxItem;
+    outboxItem?: MusafirOutboxItem;
     reversalEntries: MusafirLedgerEntry[];
     ledgerOutboxItems: MusafirOutboxItem[];
     restoredSeatsCount: number;
     preservedParcelsCount: number;
+    wasNeverSyncedToCloud: boolean;
+    isSettled: boolean;
   } => {
     const nowIso = new Date().toISOString();
-    const updatedBooking: MusafirBooking = {
-      ...booking,
-      status: 'cancelled',
-      syncState: 'pending_sync',
-    };
-    const updatedTrip = clone(trip);
+    const hasSyncedCreate = bookingOutboxItems.some(
+      (o) => o.type === 'create_booking' && o.status === 'synced',
+    );
+    const wasNeverSyncedToCloud = booking.syncState !== 'synced' && !hasSyncedCreate;
+    const isSettled = booking.financials?.settlementStatus === 'settled';
+
     const activeParcels = tripBookings.filter(
       (b) =>
         b.id !== booking.id &&
@@ -1381,52 +1485,67 @@ export async function cancelMusafirBooking(
     ).length;
 
     let restoredSeatsCount = 0;
+    let updatedTrip: MusafirTrip | undefined;
+    let manifest: MusafirManifest | undefined;
 
-    if (booking.kind === 'parcel') {
-      updatedTrip.parcelCount = activeParcels;
-    } else if (booking.kind === 'full_vehicle') {
-      // Full Charter Unlock: clear charter flag and restore all charter-locked seats
-      if (updatedTrip.fullCharterBookingId === booking.id) {
-        updatedTrip.fullCharterBookingId = undefined;
+    if (trip) {
+      const nextTrip = clone(trip);
+      if (booking.kind === 'parcel') {
+        nextTrip.parcelCount = activeParcels;
+      } else if (booking.kind === 'full_vehicle') {
+        if (nextTrip.fullCharterBookingId === booking.id) {
+          nextTrip.fullCharterBookingId = undefined;
+        }
+        nextTrip.seats = nextTrip.seats.map((s) => {
+          if (s.reservedByBookingId === booking.id || s.status === 'charter_locked') {
+            restoredSeatsCount += 1;
+            return {
+              ...s,
+              status: 'available',
+              reservedByBookingId: undefined,
+              holdExpiresAt: undefined,
+              genderLock: undefined,
+              channel: undefined,
+            };
+          }
+          return s;
+        });
+        nextTrip.parcelCount = activeParcels;
+      } else {
+        nextTrip.seats = nextTrip.seats.map((s) => {
+          if (s.reservedByBookingId === booking.id) {
+            restoredSeatsCount += 1;
+            return {
+              ...s,
+              status: 'available',
+              reservedByBookingId: undefined,
+              holdExpiresAt: undefined,
+              genderLock: undefined,
+              channel: undefined,
+            };
+          }
+          return s;
+        });
       }
-      updatedTrip.seats = updatedTrip.seats.map((s) => {
-        if (s.reservedByBookingId === booking.id || s.status === 'charter_locked') {
-          restoredSeatsCount += 1;
-          return {
-            ...s,
-            status: 'available',
-            reservedByBookingId: undefined,
-            holdExpiresAt: undefined,
-            genderLock: undefined,
-            channel: undefined,
-          };
-        }
-        return s;
-      });
-      // Strictly preserve shipment/parcel count on full-charter cancellation
-      updatedTrip.parcelCount = activeParcels;
-    } else {
-      updatedTrip.seats = updatedTrip.seats.map((s) => {
-        if (s.reservedByBookingId === booking.id) {
-          restoredSeatsCount += 1;
-          return {
-            ...s,
-            status: 'available',
-            reservedByBookingId: undefined,
-            holdExpiresAt: undefined,
-            genderLock: undefined,
-            channel: undefined,
-          };
-        }
-        return s;
-      });
+      nextTrip.version = (trip.version ?? 1) + 1;
+      nextTrip.updatedAt = nowIso;
+      updatedTrip = nextTrip;
+
+      const remainingBookings = wasNeverSyncedToCloud && !isSettled
+        ? tripBookings.filter((b) => b.id !== booking.id)
+        : tripBookings.map((b) =>
+            b.id === booking.id
+              ? {
+                  ...b,
+                  status: 'cancelled' as const,
+                  syncState: wasNeverSyncedToCloud ? ('local_only' as const) : ('pending_sync' as const),
+                  isArchived: wasNeverSyncedToCloud ? true : b.isArchived,
+                  lastSyncError: undefined,
+                }
+              : b,
+          );
+      manifest = buildManifestFromTripAndBookings(nextTrip, remainingBookings);
     }
-
-    updatedTrip.version = (trip.version ?? 1) + 1;
-    updatedTrip.updatedAt = nowIso;
-
-    const nextBookings = tripBookings.map((b) => (b.id === booking.id ? updatedBooking : b));
-    const manifest = buildManifestFromTripAndBookings(updatedTrip, nextBookings);
 
     const action =
       booking.kind === 'full_vehicle'
@@ -1437,13 +1556,14 @@ export async function cancelMusafirBooking(
 
     const auditEntry: MusafirAuditLogEntry = {
       id: generateId('aud'),
-      tripId: trip.id,
+      tripId: booking.tripId,
       bookingId: booking.id,
       action,
       actorId,
       actorLabel,
-      summary:
-        booking.kind === 'full_vehicle'
+      summary: wasNeverSyncedToCloud
+        ? `إلغاء حجز محلي لم يُرسل سحابياً (${booking.referenceCode}) وتنظيفه من طابور Outbox مع تحرير ${restoredSeatsCount} مقعد.`
+        : booking.kind === 'full_vehicle' && manifest && trip
           ? `فك قفل المركبة الكاملة (${booking.referenceCode}): تمت إعادة ${manifest.availableSeats}/${trip.totalSeats} مقعد متاح مع إبقاء ${activeParcels} طرد مسجّل.`
           : booking.kind === 'parcel'
             ? `إلغاء الطرد (${booking.referenceCode}) دون تعديل عداد المقاعد.`
@@ -1451,7 +1571,7 @@ export async function cancelMusafirBooking(
       metadata: {
         seatNumbers: booking.seatNumbers,
         restoredSeatsCount,
-        seatsTotal: trip.totalSeats,
+        seatsTotal: trip?.totalSeats ?? 0,
         preservedParcelsCount: activeParcels,
         currency: booking.financials.currency,
         amount: booking.financials.subtotalAmount,
@@ -1459,13 +1579,87 @@ export async function cancelMusafirBooking(
       createdAt: nowIso,
     };
 
+    if (wasNeverSyncedToCloud) {
+      const ledgerIds = new Set(existingBookingLedgerEntries.map((le) => le.id));
+      const outboxIdsToDelete = bookingOutboxItems
+        .filter((o) => {
+          if (o.status === 'synced') return false;
+          if (o.type === 'sync_ledger_entry') {
+            if (isSettled) return false;
+            const lid = String(o.payload?.ledgerEntryId ?? '').trim();
+            return !lid || ledgerIds.has(lid);
+          }
+          return true;
+        })
+        .map((o) => o.opId);
+
+      const docKeys = new Set<string>();
+      if (booking.documents) {
+        for (const meta of Object.values(booking.documents)) {
+          if (meta?.fileKey) docKeys.add(meta.fileKey);
+        }
+      }
+      for (const o of bookingOutboxItems) {
+        if (o.type === 'upload_document' && typeof o.payload?.fileKey === 'string') {
+          docKeys.add(o.payload.fileKey);
+        }
+      }
+
+      const reversalEntries = isSettled
+        ? buildBookingReversalLedgerEntries({
+            booking,
+            ownerUid: (booking.providerOwnerUid || trip?.providerOwnerUid || trip?.provider?.ownerUid || '').trim(),
+            reasonLabel: options?.reason?.trim() || 'إلغاء حجز محلي مقفل بتسوية',
+            mode: 'cancel',
+            refundAmount: options?.refundAmount,
+            existingEntries: existingBookingLedgerEntries,
+            actor: { uid: actorId, label: actorLabel },
+            createdAtIso: nowIso,
+          })
+        : [];
+
+      const updatedBooking: MusafirBooking | undefined = isSettled
+        ? {
+            ...booking,
+            status: 'cancelled',
+            syncState: 'local_only',
+            isArchived: true,
+            lastSyncError: undefined,
+          }
+        : undefined;
+
+      return {
+        updatedTrip,
+        updatedBooking,
+        deleteLocalBookingRecord: !isSettled,
+        outboxIdsToDelete,
+        tempDocFileKeysToDelete: Array.from(docKeys),
+        manifest,
+        auditEntry,
+        outboxItem: undefined,
+        reversalEntries,
+        ledgerOutboxItems: [],
+        restoredSeatsCount,
+        preservedParcelsCount: activeParcels,
+        wasNeverSyncedToCloud: true,
+        isSettled,
+      };
+    }
+
+    const updatedBooking: MusafirBooking = {
+      ...booking,
+      status: 'cancelled',
+      syncState: 'pending_sync',
+      lastSyncError: undefined,
+    };
+
     const outboxItem: MusafirOutboxItem = {
       opId: generateId('op'),
       idempotencyKey: `${booking.id}:cancel`,
       type: 'cancel_booking',
-      tripId: trip.id,
+      tripId: booking.tripId,
       bookingId: booking.id,
-      expectedTripVersion: trip.version,
+      expectedTripVersion: trip?.version ?? 1,
       channel: booking.channel,
       seatNumbers: booking.seatNumbers,
       bookingKind: booking.kind,
@@ -1481,7 +1675,12 @@ export async function cancelMusafirBooking(
       updatedAt: nowIso,
     };
 
-    const ownerUid = (booking.providerOwnerUid || trip.providerOwnerUid || trip.provider?.ownerUid || '').trim();
+    const ownerUid = (
+      booking.providerOwnerUid ||
+      trip?.providerOwnerUid ||
+      trip?.provider?.ownerUid ||
+      ''
+    ).trim();
     const reversalEntries = buildBookingReversalLedgerEntries({
       booking,
       ownerUid,
@@ -1497,6 +1696,9 @@ export async function cancelMusafirBooking(
     return {
       updatedTrip,
       updatedBooking,
+      deleteLocalBookingRecord: false,
+      outboxIdsToDelete: [],
+      tempDocFileKeysToDelete: [],
       manifest,
       auditEntry,
       outboxItem,
@@ -1504,6 +1706,8 @@ export async function cancelMusafirBooking(
       ledgerOutboxItems,
       restoredSeatsCount,
       preservedParcelsCount: activeParcels,
+      wasNeverSyncedToCloud: false,
+      isSettled,
     };
   };
 
@@ -1514,19 +1718,37 @@ export async function cancelMusafirBooking(
       return { ok: false, message: 'الحجز غير موجود أو ملغي بالفعل.' };
     }
     const trip = memoryFallback.trips.get(booking.tripId);
-    if (!trip) return { ok: false, message: 'الرحلة المرتبطة غير موجودة.' };
     const tripBookings = Array.from(memoryFallback.bookings.values()).filter(
-      (b) => b.tripId === trip.id,
+      (b) => b.tripId === booking.tripId,
     );
     const bookingLedger = Array.from(memoryFallback.ledgerEntries.values()).filter(
       (e) => e.bookingId === booking.id,
     );
-    const bundle = applyCancel(booking, trip, tripBookings, bookingLedger);
-    memoryFallback.trips.set(bundle.updatedTrip.id, clone(bundle.updatedTrip));
-    memoryFallback.bookings.set(bundle.updatedBooking.id, clone(bundle.updatedBooking));
-    memoryFallback.manifests.set(bundle.manifest.tripId, clone(bundle.manifest));
+    const bookingOutbox = Array.from(memoryFallback.outbox.values()).filter(
+      (o) => o.bookingId === booking.id || o.idempotencyKey.startsWith(`${booking.id}:`),
+    );
+    const bundle = applyCancel(booking, trip, tripBookings, bookingLedger, bookingOutbox);
+    if (bundle.updatedTrip) {
+      memoryFallback.trips.set(bundle.updatedTrip.id, clone(bundle.updatedTrip));
+    }
+    if (bundle.deleteLocalBookingRecord) {
+      memoryFallback.bookings.delete(booking.id);
+    } else if (bundle.updatedBooking) {
+      memoryFallback.bookings.set(bundle.updatedBooking.id, clone(bundle.updatedBooking));
+    }
+    for (const opId of bundle.outboxIdsToDelete) {
+      memoryFallback.outbox.delete(opId);
+    }
+    for (const fk of bundle.tempDocFileKeysToDelete) {
+      memoryFallback.tempDocBlobs.delete(fk);
+    }
+    if (bundle.manifest) {
+      memoryFallback.manifests.set(bundle.manifest.tripId, clone(bundle.manifest));
+    }
     memoryFallback.auditLogs.set(bundle.auditEntry.id, clone(bundle.auditEntry));
-    memoryFallback.outbox.set(bundle.outboxItem.opId, clone(bundle.outboxItem));
+    if (bundle.outboxItem) {
+      memoryFallback.outbox.set(bundle.outboxItem.opId, clone(bundle.outboxItem));
+    }
     for (const rev of bundle.reversalEntries) {
       const exists = Array.from(memoryFallback.ledgerEntries.values()).some(
         (x) => x.idempotencyKey === rev.idempotencyKey,
@@ -1539,12 +1761,15 @@ export async function cancelMusafirBooking(
 
     return {
       ok: true,
-      message:
-        booking.kind === 'full_vehicle'
+      message: bundle.wasNeverSyncedToCloud
+        ? bundle.isSettled
+          ? 'تم إلغاء الحجز المحلي المقفَل بتسوية وإزالته من طابور الإرسال مع الحفاظ على قيده المحاسبي.'
+          : 'تم إلغاء الحجز المحلي وإزالته من قائمة الانتظار وتحرير المقاعد.'
+        : booking.kind === 'full_vehicle' && bundle.manifest && trip
           ? `تم فك قفل المركبة الكاملة وإعادة المقاعد (${bundle.manifest.availableSeats}/${trip.totalSeats}) مع إبقاء ${bundle.preservedParcelsCount} طرد.`
           : 'تم إلغاء الحجز وتحرير المقعد/السجل وإثبات القيد العكسي في الدفتر والتدقيق.',
       restoredSeatsCount: bundle.restoredSeatsCount,
-      seatsTotal: trip.totalSeats,
+      seatsTotal: trip?.totalSeats,
       preservedParcelsCount: bundle.preservedParcelsCount,
       auditEntry: bundle.auditEntry,
     };
@@ -1559,6 +1784,7 @@ export async function cancelMusafirBooking(
         STORE_AUDIT_LOGS,
         STORE_OUTBOX,
         STORE_LEDGER_ENTRIES,
+        STORE_TEMP_DOC_BLOBS,
       ],
       'readwrite',
     );
@@ -1568,6 +1794,7 @@ export async function cancelMusafirBooking(
     const auditStore = tx.objectStore(STORE_AUDIT_LOGS);
     const outboxStore = tx.objectStore(STORE_OUTBOX);
     const ledgerStore = tx.objectStore(STORE_LEDGER_ENTRIES);
+    const tempDocStore = tx.objectStore(STORE_TEMP_DOC_BLOBS);
 
     let result: CancelMusafirBookingResult = { ok: false, message: 'تعذّر إلغاء الحجز.' };
 
@@ -1581,38 +1808,68 @@ export async function cancelMusafirBooking(
       const trReq = tripsStore.get(booking.tripId);
       trReq.onsuccess = () => {
         const trip = trReq.result as MusafirTrip | undefined;
-        if (!trip) {
-          result = { ok: false, message: 'الرحلة المرتبطة غير موجودة.' };
-          return;
-        }
-        const idxReq = bookingsStore.index('tripId').getAll(trip.id);
+        const idxReq = bookingsStore.index('tripId').getAll(booking.tripId);
         idxReq.onsuccess = () => {
           const tripBookings = (idxReq.result as MusafirBooking[]) ?? [];
           const ldgReq = ledgerStore.index('bookingId').getAll(booking.id);
           ldgReq.onsuccess = () => {
             const existingBookingLedgerEntries = (ldgReq.result as MusafirLedgerEntry[]) ?? [];
-            const bundle = applyCancel(booking, trip, tripBookings, existingBookingLedgerEntries);
-            tripsStore.put(bundle.updatedTrip);
-            bookingsStore.put(bundle.updatedBooking);
-            manifestsStore.put(bundle.manifest);
-            auditStore.put(bundle.auditEntry);
-            outboxStore.put(bundle.outboxItem);
-            for (const rev of bundle.reversalEntries) {
-              ledgerStore.put(rev);
-            }
-            for (const lo of bundle.ledgerOutboxItems) {
-              outboxStore.put(lo);
-            }
-            result = {
-              ok: true,
-              message:
-                booking.kind === 'full_vehicle'
-                  ? `تم فك قفل المركبة الكاملة وإعادة المقاعد (${bundle.manifest.availableSeats}/${trip.totalSeats}) مع إبقاء ${bundle.preservedParcelsCount} طرد.`
-                  : 'تم إلغاء الحجز وتحرير المقعد/السجل وإثبات القيد العكسي في الدفتر والتدقيق.',
-              restoredSeatsCount: bundle.restoredSeatsCount,
-              seatsTotal: trip.totalSeats,
-              preservedParcelsCount: bundle.preservedParcelsCount,
-              auditEntry: bundle.auditEntry,
+            const obReq = outboxStore.getAll();
+            obReq.onsuccess = () => {
+              const allOutbox = (obReq.result as MusafirOutboxItem[]) ?? [];
+              const bookingOutbox = allOutbox.filter(
+                (o) =>
+                  o.bookingId === booking.id ||
+                  o.idempotencyKey.startsWith(`${booking.id}:`),
+              );
+              const bundle = applyCancel(
+                booking,
+                trip,
+                tripBookings,
+                existingBookingLedgerEntries,
+                bookingOutbox,
+              );
+              if (bundle.updatedTrip) {
+                tripsStore.put(bundle.updatedTrip);
+              }
+              if (bundle.deleteLocalBookingRecord) {
+                bookingsStore.delete(booking.id);
+              } else if (bundle.updatedBooking) {
+                bookingsStore.put(bundle.updatedBooking);
+              }
+              for (const opId of bundle.outboxIdsToDelete) {
+                outboxStore.delete(opId);
+              }
+              for (const fk of bundle.tempDocFileKeysToDelete) {
+                tempDocStore.delete(fk);
+              }
+              if (bundle.manifest) {
+                manifestsStore.put(bundle.manifest);
+              }
+              auditStore.put(bundle.auditEntry);
+              if (bundle.outboxItem) {
+                outboxStore.put(bundle.outboxItem);
+              }
+              for (const rev of bundle.reversalEntries) {
+                ledgerStore.put(rev);
+              }
+              for (const lo of bundle.ledgerOutboxItems) {
+                outboxStore.put(lo);
+              }
+              result = {
+                ok: true,
+                message: bundle.wasNeverSyncedToCloud
+                  ? bundle.isSettled
+                    ? 'تم إلغاء الحجز المحلي المقفَل بتسوية وإزالته من طابور الإرسال مع الحفاظ على قيده المحاسبي.'
+                    : 'تم إلغاء الحجز المحلي وإزالته من قائمة الانتظار وتحرير المقاعد.'
+                  : booking.kind === 'full_vehicle' && bundle.manifest && trip
+                    ? `تم فك قفل المركبة الكاملة وإعادة المقاعد (${bundle.manifest.availableSeats}/${trip.totalSeats}) مع إبقاء ${bundle.preservedParcelsCount} طرد.`
+                    : 'تم إلغاء الحجز وتحرير المقعد/السجل وإثبات القيد العكسي في الدفتر والتدقيق.',
+                restoredSeatsCount: bundle.restoredSeatsCount,
+                seatsTotal: trip?.totalSeats,
+                preservedParcelsCount: bundle.preservedParcelsCount,
+                auditEntry: bundle.auditEntry,
+              };
             };
           };
         };
@@ -2166,16 +2423,570 @@ export interface DeleteMusafirProviderResult {
   message: string;
   removedSandboxTripsCount?: number;
   preservedRealTripsCount?: number;
+  archivedTripsCount?: number;
+  archivedBookingsCount?: number;
+  orphanedBookingsCount?: number;
+  removedOutboxCount?: number;
+  preservedLedgerEntriesCount?: number;
+  cloudArchivedTripsCount?: number;
+  cloudUpdatedBookingsCount?: number;
+  cloudFailedCount?: number;
   linkedTripsCount?: number;
   linkedBookingsCount?: number;
+}
+
+export interface OrphanedMusafirSummary {
+  orphanedBookings: MusafirBooking[];
+  orphanedTrips: MusafirTrip[];
+  orphanedOutboxItems: MusafirOutboxItem[];
+  orphanedProviderIds: string[];
+  ledgerProtectedBookingsCount: number;
+}
+
+export interface CleanupOrphanedMusafirResult {
+  ok: boolean;
+  code?: 'FORBIDDEN';
+  message: string;
+  archivedTripsCount?: number;
+  archivedBookingsCount?: number;
+  orphanedBookingsCount?: number;
+  removedOutboxCount?: number;
+  preservedLedgerEntriesCount?: number;
+  cloudArchivedTripsCount?: number;
+  cloudUpdatedBookingsCount?: number;
+  cloudFailedCount?: number;
+}
+
+export async function getDeletedMusafirProviderIds(): Promise<string[]> {
+  const db = await openMusafirDb();
+  if (!db) {
+    const raw = memoryFallback.meta.get(META_DELETED_PROVIDER_IDS);
+    return Array.isArray(raw) ? raw.filter((v): v is string => typeof v === 'string' && v.trim().length > 0) : [];
+  }
+  try {
+    const tx = db.transaction(STORE_META, 'readonly');
+    const row = (await idbReqToPromise(
+      tx.objectStore(STORE_META).get(META_DELETED_PROVIDER_IDS),
+    )) as { key: string; value?: unknown } | undefined;
+    return Array.isArray(row?.value)
+      ? row.value.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+async function appendDeletedMusafirProviderIds(providerIds: string[]): Promise<string[]> {
+  const cleaned = providerIds.map((id) => id.trim()).filter(Boolean);
+  const existing = await getDeletedMusafirProviderIds();
+  const merged = Array.from(new Set([...existing, ...cleaned]));
+  if (cleaned.length === 0) return merged;
+  const nowIso = new Date().toISOString();
+  const db = await openMusafirDb();
+  if (!db) {
+    memoryFallback.meta.set(META_DELETED_PROVIDER_IDS, merged);
+    return merged;
+  }
+  await new Promise<void>((resolve) => {
+    const tx = db.transaction(STORE_META, 'readwrite');
+    tx.objectStore(STORE_META).put({
+      key: META_DELETED_PROVIDER_IDS,
+      value: merged,
+      updatedAt: nowIso,
+    });
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => resolve();
+  });
+  return merged;
+}
+
+export interface AdminBookingFailureDiagnostic {
+  id: string;
+  timestamp: string;
+  tripId: string;
+  bookingId?: string;
+  referenceCode?: string;
+  routeSummary: string;
+  departureDate: string;
+  departureTime: string;
+  providerId: string;
+  providerName: string;
+  providerOwnerUid: string;
+  channel: 'app' | 'office_walk_in';
+  authUid: string | null;
+  authIsAnonymous: boolean;
+  code: string;
+  rawError: string;
+  reasons: string[];
+  tripServerState?: {
+    checked: boolean;
+    exists: boolean;
+    isPublished?: boolean;
+    publicationStatus?: string;
+    archivedAt?: string;
+    orphanedProvider?: boolean;
+    ownerUid?: string;
+    providerId?: string;
+    version?: number;
+    readError?: string;
+  };
+  providerState?: {
+    inDeletedList: boolean;
+    existsLocally: boolean;
+    isActive?: boolean;
+    linkStatus?: string;
+  };
+  payloadSnapshot?: {
+    keys: string[];
+    settlementStatus?: string;
+    paymentStatus?: string;
+    collectedBy?: string;
+    commissionAmount?: number;
+    subtotalAmount?: number;
+    currency?: string;
+    documentsKeys?: string[];
+  };
+  fallbackSavedToOutbox: boolean;
+  outboxOpId?: string;
+}
+
+export async function getAdminBookingFailureDiagnostics(): Promise<AdminBookingFailureDiagnostic[]> {
+  const db = await openMusafirDb();
+  if (!db) {
+    const raw = memoryFallback.meta.get(META_ADMIN_BOOKING_DIAGNOSTICS);
+    return Array.isArray(raw) ? (raw as AdminBookingFailureDiagnostic[]) : [];
+  }
+  try {
+    const tx = db.transaction(STORE_META, 'readonly');
+    const row = (await idbReqToPromise(
+      tx.objectStore(STORE_META).get(META_ADMIN_BOOKING_DIAGNOSTICS),
+    )) as { key: string; value?: unknown } | undefined;
+    return Array.isArray(row?.value) ? (row.value as AdminBookingFailureDiagnostic[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function recordAdminBookingFailureDiagnostic(
+  entry: AdminBookingFailureDiagnostic,
+): Promise<AdminBookingFailureDiagnostic[]> {
+  const existing = await getAdminBookingFailureDiagnostics();
+  const next = [entry, ...existing.filter((x) => x.id !== entry.id)].slice(0, 15);
+  const nowIso = new Date().toISOString();
+  const db = await openMusafirDb();
+  if (!db) {
+    memoryFallback.meta.set(META_ADMIN_BOOKING_DIAGNOSTICS, next);
+    return next;
+  }
+  await new Promise<void>((resolve) => {
+    const tx = db.transaction(STORE_META, 'readwrite');
+    tx.objectStore(STORE_META).put({
+      key: META_ADMIN_BOOKING_DIAGNOSTICS,
+      value: next,
+      updatedAt: nowIso,
+    });
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => resolve();
+  });
+  return next;
+}
+
+export async function getDismissedMusafirBookingIds(): Promise<string[]> {
+  const db = await openMusafirDb();
+  if (!db) {
+    const raw = memoryFallback.meta.get(META_DISMISSED_BOOKING_IDS);
+    return Array.isArray(raw) ? (raw as string[]) : [];
+  }
+  try {
+    const tx = db.transaction(STORE_META, 'readonly');
+    const row = (await idbReqToPromise(
+      tx.objectStore(STORE_META).get(META_DISMISSED_BOOKING_IDS),
+    )) as { key: string; value?: unknown } | undefined;
+    return Array.isArray(row?.value) ? (row.value as string[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function dismissMusafirBookingId(bookingId: string): Promise<string[]> {
+  const cleanId = bookingId.trim();
+  const existing = await getDismissedMusafirBookingIds();
+  if (!cleanId || existing.includes(cleanId)) return existing;
+  const next = Array.from(new Set([cleanId, ...existing])).slice(0, 300);
+  const nowIso = new Date().toISOString();
+  const db = await openMusafirDb();
+  if (!db) {
+    memoryFallback.meta.set(META_DISMISSED_BOOKING_IDS, next);
+    return next;
+  }
+  await new Promise<void>((resolve) => {
+    const tx = db.transaction(STORE_META, 'readwrite');
+    tx.objectStore(STORE_META).put({
+      key: META_DISMISSED_BOOKING_IDS,
+      value: next,
+      updatedAt: nowIso,
+    });
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => resolve();
+  });
+  return next;
+}
+
+/**
+ * Reconciles stale Outbox entries for local-only bookings so that:
+ * - Settled bookings never synced to cloud keep ALL their accounting ledger entries intact
+ *   but NEVER remain as pending booking uploads in Outbox.
+ * - Already-cancelled/rejected/timed-out bookings never synced to cloud are cleaned out of
+ *   Outbox and switched to `syncState: 'local_only'`.
+ * - Orphaned booking Outbox entries (whose booking record was deleted locally) are pruned.
+ */
+export async function reconcileStaleLocalBookingOutbox(): Promise<{
+  cleanedOutboxCount: number;
+  updatedBookingsCount: number;
+}> {
+  const [bookings, outboxItems, ledgerEntries] = await Promise.all([
+    getMusafirBookings(),
+    getMusafirOutboxItems(),
+    getMusafirLedgerEntries().catch(() => [] as MusafirLedgerEntry[]),
+  ]);
+
+  const bookingById = new Map(bookings.map((b) => [b.id, b]));
+  const ledgerIdsByBookingId = new Map<string, Set<string>>();
+  for (const le of ledgerEntries) {
+    if (!le.bookingId) continue;
+    const set = ledgerIdsByBookingId.get(le.bookingId) ?? new Set<string>();
+    set.add(le.id);
+    ledgerIdsByBookingId.set(le.bookingId, set);
+  }
+
+  const outboxIdsToDelete = new Set<string>();
+  const docFileKeysToDelete = new Set<string>();
+  const bookingsToUpdate: MusafirBooking[] = [];
+
+  for (const bk of bookings) {
+    const bkOutbox = outboxItems.filter(
+      (o) => o.bookingId === bk.id || o.idempotencyKey.startsWith(`${bk.id}:`),
+    );
+    const hasSyncedCreate = bkOutbox.some(
+      (o) => o.type === 'create_booking' && o.status === 'synced',
+    );
+    const wasNeverSyncedToCloud = bk.syncState !== 'synced' && !hasSyncedCreate;
+    if (!wasNeverSyncedToCloud) continue;
+
+    const isSettled = bk.financials?.settlementStatus === 'settled';
+    const isEnded =
+      bk.status === 'cancelled' ||
+      bk.status === 'rejected' ||
+      bk.status === 'cancelled_payment_timeout';
+
+    if (!isSettled && !isEnded) continue;
+
+    const bkLedgerIds = ledgerIdsByBookingId.get(bk.id) ?? new Set<string>();
+    let removedAnyOutbox = false;
+
+    for (const ob of bkOutbox) {
+      if (ob.status === 'synced') continue;
+      if (ob.type === 'sync_ledger_entry') {
+        if (isSettled) continue;
+        const lid = String(ob.payload?.ledgerEntryId ?? '').trim();
+        if (lid && !bkLedgerIds.has(lid)) continue;
+      }
+      outboxIdsToDelete.add(ob.opId);
+      removedAnyOutbox = true;
+      if (ob.type === 'upload_document' && typeof ob.payload?.fileKey === 'string') {
+        docFileKeysToDelete.add(ob.payload.fileKey);
+      }
+    }
+
+    if (
+      removedAnyOutbox ||
+      bk.syncState === 'pending_sync' ||
+      bk.syncState === 'conflict' ||
+      bk.lastSyncError
+    ) {
+      bookingsToUpdate.push({
+        ...bk,
+        syncState: 'local_only',
+        lastSyncError: undefined,
+        isArchived: isEnded ? true : bk.isArchived,
+      });
+    }
+  }
+
+  for (const ob of outboxItems) {
+    if (ob.status === 'synced') continue;
+    if (
+      ob.type === 'create_booking' ||
+      ob.type === 'cancel_booking' ||
+      ob.type === 'upload_document' ||
+      ob.type === 'update_booking_seats'
+    ) {
+      if (ob.bookingId && !bookingById.has(ob.bookingId)) {
+        outboxIdsToDelete.add(ob.opId);
+        if (ob.type === 'upload_document' && typeof ob.payload?.fileKey === 'string') {
+          docFileKeysToDelete.add(ob.payload.fileKey);
+        }
+      }
+    }
+  }
+
+  if (
+    outboxIdsToDelete.size === 0 &&
+    bookingsToUpdate.length === 0 &&
+    docFileKeysToDelete.size === 0
+  ) {
+    return { cleanedOutboxCount: 0, updatedBookingsCount: 0 };
+  }
+
+  const db = await openMusafirDb();
+  if (!db) {
+    for (const opId of outboxIdsToDelete) memoryFallback.outbox.delete(opId);
+    for (const fk of docFileKeysToDelete) memoryFallback.tempDocBlobs.delete(fk);
+    for (const bk of bookingsToUpdate) memoryFallback.bookings.set(bk.id, clone(bk));
+  } else {
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(
+        [STORE_BOOKINGS, STORE_OUTBOX, STORE_TEMP_DOC_BLOBS],
+        'readwrite',
+      );
+      const bStore = tx.objectStore(STORE_BOOKINGS);
+      const oStore = tx.objectStore(STORE_OUTBOX);
+      const dStore = tx.objectStore(STORE_TEMP_DOC_BLOBS);
+      for (const opId of outboxIdsToDelete) oStore.delete(opId);
+      for (const fk of docFileKeysToDelete) dStore.delete(fk);
+      for (const bk of bookingsToUpdate) bStore.put(clone(bk));
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  }
+
+  return {
+    cleanedOutboxCount: outboxIdsToDelete.size,
+    updatedBookingsCount: bookingsToUpdate.length,
+  };
+}
+
+export async function removeMusafirBookingFromLocalList(
+  bookingId: string,
+  actor?: { uid?: string; label?: string; isAdmin?: boolean },
+): Promise<{ ok: boolean; archivedOnly?: boolean; message: string }> {
+  const [bookings, trips, outboxItems, ledgerEntries] = await Promise.all([
+    getMusafirBookings(),
+    getMusafirTrips({ includeMockData: true, allowSeed: false }),
+    getMusafirOutboxItems(),
+    getMusafirLedgerEntries().catch(() => [] as MusafirLedgerEntry[]),
+  ]);
+
+  const booking = bookings.find((b) => b.id === bookingId);
+  if (!booking) {
+    return { ok: false, message: 'الحجز غير موجود محلياً.' };
+  }
+
+  const nowIso = new Date().toISOString();
+  const isSettled = booking.financials?.settlementStatus === 'settled';
+  const bkOutbox = outboxItems.filter(
+    (o) => o.bookingId === booking.id || o.idempotencyKey.startsWith(`${booking.id}:`),
+  );
+  const hasSyncedCreate = bkOutbox.some(
+    (o) => o.type === 'create_booking' && o.status === 'synced',
+  );
+  const wasNeverSyncedToCloud = booking.syncState !== 'synced' && !hasSyncedCreate;
+  const bkLedgerIds = new Set(
+    ledgerEntries.filter((le) => le.bookingId === booking.id).map((le) => le.id),
+  );
+
+  const outboxIdsToDelete: string[] = [];
+  const docFileKeysToDelete = new Set<string>();
+  if (booking.documents) {
+    for (const meta of Object.values(booking.documents)) {
+      if (meta?.fileKey) docFileKeysToDelete.add(meta.fileKey);
+    }
+  }
+  for (const ob of bkOutbox) {
+    if (ob.status === 'synced') continue;
+    if (ob.type === 'sync_ledger_entry') {
+      if (isSettled) continue;
+      const lid = String(ob.payload?.ledgerEntryId ?? '').trim();
+      if (lid && !bkLedgerIds.has(lid)) continue;
+    }
+    outboxIdsToDelete.push(ob.opId);
+    if (ob.type === 'upload_document' && typeof ob.payload?.fileKey === 'string') {
+      docFileKeysToDelete.add(ob.payload.fileKey);
+    }
+  }
+
+  if (isSettled) {
+    const updatedBooking: MusafirBooking = {
+      ...booking,
+      isArchived: true,
+      syncState: wasNeverSyncedToCloud ? 'local_only' : booking.syncState,
+      lastSyncError: undefined,
+    };
+    const db = await openMusafirDb();
+    if (!db) {
+      memoryFallback.bookings.set(booking.id, clone(updatedBooking));
+      for (const opId of outboxIdsToDelete) memoryFallback.outbox.delete(opId);
+      for (const fk of docFileKeysToDelete) memoryFallback.tempDocBlobs.delete(fk);
+    } else {
+      await new Promise<void>((resolve) => {
+        const tx = db.transaction(
+          [STORE_BOOKINGS, STORE_OUTBOX, STORE_TEMP_DOC_BLOBS],
+          'readwrite',
+        );
+        tx.objectStore(STORE_BOOKINGS).put(clone(updatedBooking));
+        const oStore = tx.objectStore(STORE_OUTBOX);
+        const dStore = tx.objectStore(STORE_TEMP_DOC_BLOBS);
+        for (const opId of outboxIdsToDelete) oStore.delete(opId);
+        for (const fk of docFileKeysToDelete) dStore.delete(fk);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      });
+    }
+    if (
+      booking.status === 'cancelled' ||
+      booking.status === 'rejected' ||
+      booking.status === 'cancelled_payment_timeout'
+    ) {
+      await dismissMusafirBookingId(booking.id);
+    }
+    return {
+      ok: true,
+      archivedOnly: true,
+      message:
+        'الحجز مقفل بتسوية مالية معتمدة — تم الاحتفاظ بقيده المحاسبي ونقله للأرشيف وإزالته من طابور Outbox.',
+    };
+  }
+
+  const trip = trips.find((t) => t.id === booking.tripId);
+  const wasEnded =
+    booking.status === 'cancelled' ||
+    booking.status === 'rejected' ||
+    booking.status === 'cancelled_payment_timeout';
+
+  let updatedTrip: MusafirTrip | undefined;
+  let manifest: MusafirManifest | undefined;
+  if (trip && !wasEnded) {
+    const nextTrip = clone(trip);
+    const activeParcels = bookings.filter(
+      (b) =>
+        b.tripId === trip.id &&
+        b.id !== booking.id &&
+        b.kind === 'parcel' &&
+        b.status !== 'cancelled' &&
+        b.status !== 'rejected' &&
+        b.status !== 'cancelled_payment_timeout',
+    ).length;
+    if (booking.kind === 'parcel') {
+      nextTrip.parcelCount = activeParcels;
+    } else if (booking.kind === 'full_vehicle') {
+      if (nextTrip.fullCharterBookingId === booking.id) {
+        nextTrip.fullCharterBookingId = undefined;
+      }
+      nextTrip.seats = nextTrip.seats.map((s) =>
+        s.reservedByBookingId === booking.id || s.status === 'charter_locked'
+          ? {
+              ...s,
+              status: 'available',
+              reservedByBookingId: undefined,
+              holdExpiresAt: undefined,
+              genderLock: undefined,
+              channel: undefined,
+            }
+          : s,
+      );
+      nextTrip.parcelCount = activeParcels;
+    } else {
+      nextTrip.seats = nextTrip.seats.map((s) =>
+        s.reservedByBookingId === booking.id
+          ? {
+              ...s,
+              status: 'available',
+              reservedByBookingId: undefined,
+              holdExpiresAt: undefined,
+              genderLock: undefined,
+              channel: undefined,
+            }
+          : s,
+      );
+    }
+    nextTrip.version = (trip.version ?? 1) + 1;
+    nextTrip.updatedAt = nowIso;
+    updatedTrip = nextTrip;
+    manifest = buildManifestFromTripAndBookings(
+      nextTrip,
+      bookings.filter((b) => b.tripId === trip.id && b.id !== booking.id),
+    );
+  }
+
+  const auditEntry: MusafirAuditLogEntry = {
+    id: generateId('aud'),
+    tripId: booking.tripId,
+    bookingId: booking.id,
+    action: 'booking_deleted',
+    actorId: actor?.uid || 'local_operator',
+    actorLabel: actor?.label || 'المستخدم المحلي',
+    summary: `إزالة الحجز (${booking.referenceCode}) من القائمة المحلية وتنظيف طابور الانتظار.`,
+    createdAt: nowIso,
+  };
+
+  const db = await openMusafirDb();
+  if (!db) {
+    if (updatedTrip) memoryFallback.trips.set(updatedTrip.id, clone(updatedTrip));
+    if (manifest) memoryFallback.manifests.set(manifest.tripId, clone(manifest));
+    memoryFallback.bookings.delete(booking.id);
+    for (const opId of outboxIdsToDelete) memoryFallback.outbox.delete(opId);
+    for (const fk of docFileKeysToDelete) memoryFallback.tempDocBlobs.delete(fk);
+    memoryFallback.auditLogs.set(auditEntry.id, clone(auditEntry));
+  } else {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(
+        [
+          STORE_TRIPS,
+          STORE_BOOKINGS,
+          STORE_MANIFESTS,
+          STORE_OUTBOX,
+          STORE_TEMP_DOC_BLOBS,
+          STORE_AUDIT_LOGS,
+        ],
+        'readwrite',
+      );
+      if (updatedTrip) tx.objectStore(STORE_TRIPS).put(clone(updatedTrip));
+      if (manifest) tx.objectStore(STORE_MANIFESTS).put(clone(manifest));
+      tx.objectStore(STORE_BOOKINGS).delete(booking.id);
+      const oStore = tx.objectStore(STORE_OUTBOX);
+      const dStore = tx.objectStore(STORE_TEMP_DOC_BLOBS);
+      for (const opId of outboxIdsToDelete) oStore.delete(opId);
+      for (const fk of docFileKeysToDelete) dStore.delete(fk);
+      tx.objectStore(STORE_AUDIT_LOGS).put(clone(auditEntry));
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('Remove booking failed'));
+    });
+  }
+
+  if (!wasNeverSyncedToCloud) {
+    await dismissMusafirBookingId(booking.id);
+  }
+
+  return {
+    ok: true,
+    archivedOnly: false,
+    message: 'تمت إزالة الحجز من القائمة وتنظيف طابور الانتظار بنجاح.',
+  };
+}
+
+function isBookingOrphanedRecord(b: MusafirBooking): boolean {
+  return Boolean(
+    b.orphanedProvider === true || b.providerLifecycleStatus === 'orphaned_provider',
+  );
 }
 
 /**
  * Admin-only deletion of a Musafir provider.
  * - Strictly rejects non-admin callers and logs the rejected attempt in audit_logs.
- * - Allows direct deletion for sandbox providers (local_sandbox / local_demo) or providers with 0 trips & 0 active bookings.
- * - Requires explicit force + non-empty reason for real (firebase_auth) providers with linked trips/bookings.
- * - Cleans ONLY the provider's sandbox trips (never deletes dataSource === 'local' or 'cloud' records).
+ * - Never deletes any ledger entry in STORE_LEDGER_ENTRIES (preserves full accounting history).
+ * - Archives trips/bookings not locked by settlement, and marks any booking with a ledger entry
+ *   or settled status as `orphaned_provider` (visible strictly in admin audit, hidden from passengers).
+ * - Cleans Outbox entries referencing the deleted providerId, deleted trips, or deleted bookings.
  */
 export async function deleteMusafirProvider(
   providerId: string,
@@ -2206,20 +3017,43 @@ export async function deleteMusafirProvider(
     return { ok: false, code: 'NOT_FOUND', message: 'المزوّد غير موجود أو سبق حذفه.' };
   }
 
-  const allTrips = await getMusafirTrips({ includeMockData: true, allowSeed: false });
-  const allBookings = await getMusafirBookings();
+  const [allTrips, allBookings, allLedgerEntries, allOutboxItems] = await Promise.all([
+    getMusafirTrips({ includeMockData: true, allowSeed: false }),
+    getMusafirBookings(),
+    getMusafirLedgerEntries(),
+    getMusafirOutboxItems(),
+  ]);
 
   const providerTrips = allTrips.filter((t) => doesTripBelongToProvider(t, target));
   const providerTripIds = new Set(providerTrips.map((t) => t.id));
-  const sandboxTripsToClean = providerTrips.filter(isSandboxTripRecord);
-  const realTripsToPreserve = providerTrips.filter((t) => !isSandboxTripRecord(t));
-  const sandboxTripIds = new Set(sandboxTripsToClean.map((t) => t.id));
+  const providerBookings = allBookings.filter((b) =>
+    doesBookingBelongToProvider(b, target, providerTripIds),
+  );
+  const providerBookingIds = new Set(providerBookings.map((b) => b.id));
 
-  const activeBookings = allBookings.filter(
-    (b) =>
-      doesBookingBelongToProvider(b, target, providerTripIds) &&
-      b.status !== 'cancelled' &&
-      b.status !== 'rejected',
+  const providerLedgerEntries = allLedgerEntries.filter(
+    (e) =>
+      e.providerId === target.id ||
+      (e.tripId && providerTripIds.has(e.tripId)) ||
+      (e.bookingId && providerBookingIds.has(e.bookingId)),
+  );
+  const ledgerBookingIds = new Set<string>();
+  const settledOrLockedLedgerBookingIds = new Set<string>();
+  const ledgerTripIds = new Set<string>();
+  for (const entry of providerLedgerEntries) {
+    if (entry.bookingId) {
+      ledgerBookingIds.add(entry.bookingId);
+      if (entry.settlementLockStatus === 'settled' || entry.settlementLockStatus === 'locked') {
+        settledOrLockedLedgerBookingIds.add(entry.bookingId);
+      }
+    }
+    if (entry.tripId) {
+      ledgerTripIds.add(entry.tripId);
+    }
+  }
+
+  const activeBookings = providerBookings.filter(
+    (b) => b.status !== 'cancelled' && b.status !== 'rejected' && !b.isArchived,
   );
   const isSandboxProvider = isSandboxProviderRecord(target);
   const hasLinkedRecords = providerTrips.length > 0 || activeBookings.length > 0;
@@ -2252,58 +3086,779 @@ export async function deleteMusafirProvider(
     }
   }
 
-  const sandboxBookingsToClean = allBookings.filter((b) => sandboxTripIds.has(b.tripId));
+  const orphanReasonText = cleanReason || `حذف المكتب «${target.name}»`;
+
+  // Classify trips: delete clean sandbox trips with no ledger links; archive everything else
+  const sandboxTripsToDelete: MusafirTrip[] = [];
+  const tripsToArchive: MusafirTrip[] = [];
+  for (const trip of providerTrips) {
+    const tripHasLedger =
+      ledgerTripIds.has(trip.id) ||
+      providerBookings.some(
+        (b) =>
+          b.tripId === trip.id &&
+          (ledgerBookingIds.has(b.id) || b.financials.settlementStatus === 'settled'),
+      );
+    if (isSandboxTripRecord(trip) && !tripHasLedger) {
+      sandboxTripsToDelete.push(trip);
+    } else {
+      tripsToArchive.push({
+        ...trip,
+        publicationStatus: 'archived',
+        archivedAt: trip.archivedAt ?? nowIso,
+        orphanedProvider: true,
+        orphanedAt: trip.orphanedAt ?? nowIso,
+        version: (trip.version ?? 1) + 1,
+      });
+    }
+  }
+  const deletedSandboxTripIds = new Set(sandboxTripsToDelete.map((t) => t.id));
+
+  // Classify bookings:
+  // - Bookings on removed sandbox trips with NO ledger/settlement => delete
+  // - Bookings with any ledger entry OR settlementStatus === 'settled' => preserve & tag orphaned_provider
+  // - Other bookings (not settlement-locked) => archive & tag orphaned_provider
+  const bookingsToDelete: MusafirBooking[] = [];
+  const bookingsToUpdate: MusafirBooking[] = [];
+  let archivedBookingsCount = 0;
+  let orphanedBookingsCount = 0;
+
+  for (const bk of providerBookings) {
+    const hasLedgerEntry = ledgerBookingIds.has(bk.id);
+    const isSettlementLocked =
+      bk.financials.settlementStatus === 'settled' ||
+      settledOrLockedLedgerBookingIds.has(bk.id);
+
+    if (deletedSandboxTripIds.has(bk.tripId) && !hasLedgerEntry && !isSettlementLocked) {
+      bookingsToDelete.push(bk);
+      continue;
+    }
+
+    const shouldArchive = !isSettlementLocked;
+    if (shouldArchive && !bk.isArchived) {
+      archivedBookingsCount += 1;
+    }
+    if (hasLedgerEntry || isSettlementLocked) {
+      orphanedBookingsCount += 1;
+    }
+
+    bookingsToUpdate.push({
+      ...bk,
+      isArchived: shouldArchive ? true : bk.isArchived,
+      archivedAt: shouldArchive ? bk.archivedAt ?? nowIso : bk.archivedAt,
+      archivedBy: shouldArchive ? bk.archivedBy ?? actor.uid : bk.archivedBy,
+      orphanedProvider: true,
+      providerLifecycleStatus: 'orphaned_provider',
+      orphanedAt: bk.orphanedAt ?? nowIso,
+      orphanedReason: orphanReasonText,
+      syncState: 'local_only',
+    });
+  }
+
+  const deletedBookingIds = new Set(bookingsToDelete.map((b) => b.id));
+
+  // Clean Outbox items referencing the deleted providerId, removed trips, or removed bookings
+  const outboxToDelete = allOutboxItems.filter((item) => {
+    const itemProviderId = String(item.payload?.providerId ?? '').trim();
+    if (itemProviderId && itemProviderId === target.id) return true;
+    if (providerTripIds.has(item.tripId)) return true;
+    if (item.bookingId && deletedBookingIds.has(item.bookingId)) return true;
+    if (item.bookingId && providerBookingIds.has(item.bookingId)) return true;
+    return false;
+  });
+
   const auditEntry: MusafirAuditLogEntry = {
     id: generateId('aud'),
     action: 'provider_deleted',
     actorId: actor.uid,
     actorLabel: actor.label,
-    summary: `حذف المزوّد «${target.name}» (${target.username} / ${target.ownerUid} / ${isSandboxProvider ? 'local_sandbox' : 'firebase_auth'})${cleanReason ? ` — السبب: ${cleanReason}` : ''} · تنظيف ${sandboxTripsToClean.length} رحلة تجريبية مع الإبقاء على ${realTripsToPreserve.length} رحلة حقيقية.`,
+    summary: `حذف المزوّد «${target.name}» (${target.username} / ${target.ownerUid} / ${isSandboxProvider ? 'local_sandbox' : 'firebase_auth'})${cleanReason ? ` — السبب: ${cleanReason}` : ''} · أرشفة ${tripsToArchive.length} رحلة و${archivedBookingsCount} حجز، وسم ${orphanedBookingsCount} حجز بقيود مالية كـ orphaned_provider، تنظيف ${sandboxTripsToDelete.length} رحلة تجريبية و${outboxToDelete.length} عنصر Outbox، مع الحفاظ التام على ${providerLedgerEntries.length} قيد محاسبي.`,
+    createdAt: nowIso,
+  };
+
+  const orphanAuditEntry: MusafirAuditLogEntry | null =
+    tripsToArchive.length > 0 || bookingsToUpdate.length > 0 || outboxToDelete.length > 0
+      ? {
+          id: generateId('aud'),
+          action: 'provider_orphaned_records',
+          actorId: actor.uid,
+          actorLabel: actor.label,
+          summary: `فصل وأرشفة سجلات المكتب المحذوف «${target.name}» (${target.id}): ${tripsToArchive.length} رحلة مؤرشفة، ${archivedBookingsCount} حجز مؤرشف، ${orphanedBookingsCount} حجز موسوم كـ orphaned_provider، وحذف ${outboxToDelete.length} عنصر من Outbox.`,
+          createdAt: nowIso,
+        }
+      : null;
+
+  const existingDeletedIds = await getDeletedMusafirProviderIds();
+  const nextDeletedIds = Array.from(new Set([...existingDeletedIds, target.id]));
+
+  const db = await openMusafirDb();
+  if (!db) {
+    memoryFallback.providers.delete(target.id);
+    memoryFallback.meta.set(META_DELETED_PROVIDER_IDS, nextDeletedIds);
+    for (const st of sandboxTripsToDelete) {
+      memoryFallback.trips.delete(st.id);
+      memoryFallback.manifests.delete(st.id);
+    }
+    for (const at of tripsToArchive) {
+      memoryFallback.trips.set(at.id, at);
+    }
+    for (const dbk of bookingsToDelete) {
+      memoryFallback.bookings.delete(dbk.id);
+    }
+    for (const ubk of bookingsToUpdate) {
+      memoryFallback.bookings.set(ubk.id, ubk);
+    }
+    for (const ob of outboxToDelete) {
+      memoryFallback.outbox.delete(ob.opId);
+    }
+    memoryFallback.auditLogs.set(auditEntry.id, auditEntry);
+    if (orphanAuditEntry) {
+      memoryFallback.auditLogs.set(orphanAuditEntry.id, orphanAuditEntry);
+    }
+  } else {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(
+        [
+          STORE_PROVIDERS,
+          STORE_TRIPS,
+          STORE_BOOKINGS,
+          STORE_OUTBOX,
+          STORE_MANIFESTS,
+          STORE_AUDIT_LOGS,
+          STORE_META,
+        ],
+        'readwrite',
+      );
+      tx.objectStore(STORE_PROVIDERS).delete(target.id);
+      tx.objectStore(STORE_META).put({
+        key: META_DELETED_PROVIDER_IDS,
+        value: nextDeletedIds,
+        updatedAt: nowIso,
+      });
+      const tripsStore = tx.objectStore(STORE_TRIPS);
+      const manifestsStore = tx.objectStore(STORE_MANIFESTS);
+      for (const st of sandboxTripsToDelete) {
+        tripsStore.delete(st.id);
+        manifestsStore.delete(st.id);
+      }
+      for (const at of tripsToArchive) {
+        tripsStore.put(at);
+      }
+      const bookingsStore = tx.objectStore(STORE_BOOKINGS);
+      for (const dbk of bookingsToDelete) {
+        bookingsStore.delete(dbk.id);
+      }
+      for (const ubk of bookingsToUpdate) {
+        bookingsStore.put(ubk);
+      }
+      const outboxStore = tx.objectStore(STORE_OUTBOX);
+      for (const ob of outboxToDelete) {
+        outboxStore.delete(ob.opId);
+      }
+      const auditStore = tx.objectStore(STORE_AUDIT_LOGS);
+      auditStore.put(auditEntry);
+      if (orphanAuditEntry) {
+        auditStore.put(orphanAuditEntry);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('Delete provider failed'));
+    });
+  }
+
+  let cloudArchivedTripsCount = 0;
+  let cloudUpdatedBookingsCount = 0;
+  let cloudFailedCount = 0;
+  if (tripsToArchive.length > 0 || bookingsToUpdate.length > 0) {
+    try {
+      const { syncOrphanedTripsAndBookingsToCloud } = await import('./musafirAuth');
+      const cloudSync = await syncOrphanedTripsAndBookingsToCloud({
+        tripIdsToArchive: tripsToArchive
+          .filter((t) => !isSandboxTripRecord(t) && !isSeedMusafirTripId(t.id))
+          .map((t) => t.id),
+        bookingsToUpdate: bookingsToUpdate.map((bk) => ({
+          id: bk.id,
+          isArchived: bk.isArchived,
+          archivedAt: bk.archivedAt,
+          archivedBy: bk.archivedBy,
+          orphanedAt: bk.orphanedAt ?? nowIso,
+          orphanedReason: bk.orphanedReason ?? orphanReasonText,
+        })),
+      });
+      cloudArchivedTripsCount = cloudSync.archivedTripsCount;
+      cloudUpdatedBookingsCount = cloudSync.updatedBookingsCount;
+      cloudFailedCount = cloudSync.failedCount;
+    } catch {
+      // non-fatal best-effort cloud sync
+    }
+  }
+
+  const cloudNote =
+    cloudArchivedTripsCount > 0 || cloudUpdatedBookingsCount > 0
+      ? ` (السحابة: أرشفة ${cloudArchivedTripsCount} رحلة وتحديث ${cloudUpdatedBookingsCount} حجز)`
+      : '';
+
+  return {
+    ok: true,
+    message: `تم حذف المزوّد «${target.name}» وأرشفة ${tripsToArchive.length} رحلة و${archivedBookingsCount} حجز${orphanedBookingsCount > 0 ? ` مع وسم ${orphanedBookingsCount} حجز كـ orphaned_provider` : ''} وتنظيف ${outboxToDelete.length} عنصر Outbox مع حفظ الدفتر المحاسبي${cloudNote}.`,
+    removedSandboxTripsCount: sandboxTripsToDelete.length,
+    preservedRealTripsCount: tripsToArchive.length,
+    archivedTripsCount: tripsToArchive.length,
+    archivedBookingsCount,
+    orphanedBookingsCount,
+    removedOutboxCount: outboxToDelete.length,
+    preservedLedgerEntriesCount: providerLedgerEntries.length,
+    cloudArchivedTripsCount,
+    cloudUpdatedBookingsCount,
+    cloudFailedCount,
+  };
+}
+
+/**
+ * Computes a read-only snapshot of orphaned trips, bookings, and Outbox items
+ * referencing deleted/missing provider IDs or already marked as `orphaned_provider`.
+ */
+export async function getOrphanedMusafirSummary(): Promise<OrphanedMusafirSummary> {
+  const [providers, trips, bookings, ledgerEntries, outboxItems, deletedIdsList] = await Promise.all([
+    getMusafirProviders({ allowSeed: false, includeSandbox: true }),
+    getMusafirTrips({ includeMockData: true, allowSeed: false }),
+    getMusafirBookings(),
+    getMusafirLedgerEntries(),
+    getMusafirOutboxItems(),
+    getDeletedMusafirProviderIds(),
+  ]);
+
+  const validProviderIds = new Set(providers.map((p) => p.id));
+  const deletedProviderIds = new Set(deletedIdsList);
+  const checkMissing = validProviderIds.size > 0;
+  const orphanedProviderIds = new Set<string>(deletedIdsList);
+  const ledgerBookingIds = new Set<string>();
+  for (const e of ledgerEntries) {
+    if (e.bookingId) ledgerBookingIds.add(e.bookingId);
+  }
+
+  const isProviderDeletedOrMissing = (providerId?: string) => {
+    const clean = (providerId ?? '').trim();
+    if (!clean) return false;
+    if (deletedProviderIds.has(clean)) return true;
+    return checkMissing && !validProviderIds.has(clean);
+  };
+
+  const orphanedTrips = trips.filter((t) => {
+    const missing = isProviderDeletedOrMissing(t.providerId);
+    if (t.orphanedProvider || missing) {
+      if (t.providerId && !validProviderIds.has(t.providerId)) {
+        orphanedProviderIds.add(t.providerId);
+      }
+      return true;
+    }
+    return false;
+  });
+  const orphanedTripIdSet = new Set(orphanedTrips.map((t) => t.id));
+  const allTripIdSet = new Set(trips.map((t) => t.id));
+
+  const orphanedBookings = bookings.filter((b) => {
+    const missingProv = isProviderDeletedOrMissing(b.providerId);
+    const inOrphanTrip = orphanedTripIdSet.has(b.tripId);
+    if (isBookingOrphanedRecord(b) || missingProv || inOrphanTrip) {
+      if (b.providerId && !validProviderIds.has(b.providerId)) {
+        orphanedProviderIds.add(b.providerId);
+      }
+      return true;
+    }
+    return false;
+  });
+
+  const ledgerProtectedBookingsCount = orphanedBookings.filter(
+    (b) => ledgerBookingIds.has(b.id) || b.financials.settlementStatus === 'settled',
+  ).length;
+
+  const orphanedOutboxItems = outboxItems.filter((item) => {
+    const itemProviderId = String(item.payload?.providerId ?? '').trim();
+    const missingProv = isProviderDeletedOrMissing(itemProviderId);
+    const pointsToOrphanTrip =
+      orphanedTripIdSet.has(item.tripId) ||
+      (checkMissing && Boolean(item.tripId) && !allTripIdSet.has(item.tripId));
+    if (missingProv) {
+      orphanedProviderIds.add(itemProviderId);
+      return true;
+    }
+    return pointsToOrphanTrip;
+  });
+
+  return {
+    orphanedBookings,
+    orphanedTrips,
+    orphanedOutboxItems,
+    orphanedProviderIds: Array.from(orphanedProviderIds),
+    ledgerProtectedBookingsCount,
+  };
+}
+
+/**
+ * Admin-only cleanup utility for orphaned records pointing to deleted providers.
+ * - Archives trips and non-settlement-locked bookings whose providerId no longer exists.
+ * - Marks bookings with financial ledger entries or settled status as `orphaned_provider`
+ *   without touching or deleting any entry in STORE_LEDGER_ENTRIES.
+ * - Removes Outbox items referencing deleted provider IDs or orphaned/deleted trips.
+ */
+export async function cleanupOrphanedMusafirRecords(
+  actor: MusafirActor,
+): Promise<CleanupOrphanedMusafirResult> {
+  const nowIso = new Date().toISOString();
+  if (!actor?.isAdmin) {
+    return {
+      ok: false,
+      code: 'FORBIDDEN',
+      message: 'تنظيف السجلات اليتيمة متاح لصاحب النظام (الأدمن) فقط.',
+    };
+  }
+
+  const [providers, trips, bookings, ledgerEntries, outboxItems, deletedIdsList] = await Promise.all([
+    getMusafirProviders({ allowSeed: false, includeSandbox: true }),
+    getMusafirTrips({ includeMockData: true, allowSeed: false }),
+    getMusafirBookings(),
+    getMusafirLedgerEntries(),
+    getMusafirOutboxItems(),
+    getDeletedMusafirProviderIds(),
+  ]);
+
+  const validProviderIds = new Set(providers.map((p) => p.id));
+  const deletedProviderIds = new Set(deletedIdsList);
+  const discoveredDeletedIds = new Set<string>();
+  const checkMissing = validProviderIds.size > 0;
+  const ledgerBookingIds = new Set<string>();
+  const settledOrLockedLedgerBookingIds = new Set<string>();
+  for (const e of ledgerEntries) {
+    if (e.bookingId) {
+      ledgerBookingIds.add(e.bookingId);
+      if (e.settlementLockStatus === 'settled' || e.settlementLockStatus === 'locked') {
+        settledOrLockedLedgerBookingIds.add(e.bookingId);
+      }
+    }
+  }
+
+  const isProviderDeletedOrMissing = (providerId?: string) => {
+    const clean = (providerId ?? '').trim();
+    if (!clean) return false;
+    if (deletedProviderIds.has(clean)) return true;
+    return checkMissing && !validProviderIds.has(clean);
+  };
+
+  const tripsToArchive: MusafirTrip[] = [];
+  const allOrphanedTrips: MusafirTrip[] = [];
+  const orphanedTripIdSet = new Set<string>();
+  const allTripIdSet = new Set(trips.map((t) => t.id));
+
+  for (const trip of trips) {
+    const missingProv = isProviderDeletedOrMissing(trip.providerId);
+    if (missingProv || trip.orphanedProvider) {
+      orphanedTripIdSet.add(trip.id);
+      if (trip.providerId && !validProviderIds.has(trip.providerId)) {
+        discoveredDeletedIds.add(trip.providerId);
+      }
+      allOrphanedTrips.push(trip);
+      if (trip.publicationStatus !== 'archived' || !trip.orphanedProvider) {
+        tripsToArchive.push({
+          ...trip,
+          publicationStatus: 'archived',
+          archivedAt: trip.archivedAt ?? nowIso,
+          orphanedProvider: true,
+          orphanedAt: trip.orphanedAt ?? nowIso,
+          version: (trip.version ?? 1) + 1,
+        });
+      }
+    }
+  }
+
+  const bookingsToUpdate: MusafirBooking[] = [];
+  const allOrphanedBookingsForCloud: MusafirBooking[] = [];
+  let archivedBookingsCount = 0;
+  let orphanedBookingsCount = 0;
+
+  for (const bk of bookings) {
+    const missingProv = isProviderDeletedOrMissing(bk.providerId);
+    const inOrphanTrip = orphanedTripIdSet.has(bk.tripId);
+    if (!missingProv && !inOrphanTrip && !isBookingOrphanedRecord(bk)) {
+      continue;
+    }
+
+    if (bk.providerId && !validProviderIds.has(bk.providerId)) {
+      discoveredDeletedIds.add(bk.providerId);
+    }
+
+    const hasLedgerEntry = ledgerBookingIds.has(bk.id);
+    const isSettlementLocked =
+      bk.financials.settlementStatus === 'settled' ||
+      settledOrLockedLedgerBookingIds.has(bk.id);
+    const shouldArchive = !isSettlementLocked;
+    const needsUpdate =
+      bk.providerLifecycleStatus !== 'orphaned_provider' ||
+      !bk.orphanedProvider ||
+      (shouldArchive && !bk.isArchived);
+
+    const nextBooking: MusafirBooking = {
+      ...bk,
+      isArchived: shouldArchive ? true : bk.isArchived,
+      archivedAt: shouldArchive ? bk.archivedAt ?? nowIso : bk.archivedAt,
+      archivedBy: shouldArchive ? bk.archivedBy ?? actor.uid : bk.archivedBy,
+      orphanedProvider: true,
+      providerLifecycleStatus: 'orphaned_provider',
+      orphanedAt: bk.orphanedAt ?? nowIso,
+      orphanedReason: bk.orphanedReason ?? 'تنظيف تلقائي لسجل مرتبط بمكتب محذوف',
+      syncState: 'local_only',
+    };
+    allOrphanedBookingsForCloud.push(nextBooking);
+
+    if (needsUpdate) {
+      if (shouldArchive && !bk.isArchived) archivedBookingsCount += 1;
+      if (hasLedgerEntry || isSettlementLocked) orphanedBookingsCount += 1;
+      bookingsToUpdate.push(nextBooking);
+    }
+  }
+
+  const outboxToDelete = outboxItems.filter((item) => {
+    const itemProviderId = String(item.payload?.providerId ?? '').trim();
+    if (isProviderDeletedOrMissing(itemProviderId)) {
+      if (itemProviderId) discoveredDeletedIds.add(itemProviderId);
+      return true;
+    }
+    if (orphanedTripIdSet.has(item.tripId)) return true;
+    if (checkMissing && item.tripId && !allTripIdSet.has(item.tripId)) return true;
+    return false;
+  });
+
+  if (discoveredDeletedIds.size > 0) {
+    await appendDeletedMusafirProviderIds(Array.from(discoveredDeletedIds));
+  }
+
+  if (
+    tripsToArchive.length === 0 &&
+    bookingsToUpdate.length === 0 &&
+    outboxToDelete.length === 0 &&
+    allOrphanedTrips.length === 0 &&
+    allOrphanedBookingsForCloud.length === 0
+  ) {
+    return {
+      ok: true,
+      message: 'لا توجد سجلات يتيمة أو عناصر Outbox عالقة لمكاتب محذوفة حالياً.',
+      archivedTripsCount: 0,
+      archivedBookingsCount: 0,
+      orphanedBookingsCount: 0,
+      removedOutboxCount: 0,
+      preservedLedgerEntriesCount: ledgerEntries.length,
+      cloudArchivedTripsCount: 0,
+      cloudUpdatedBookingsCount: 0,
+      cloudFailedCount: 0,
+    };
+  }
+
+  if (tripsToArchive.length > 0 || bookingsToUpdate.length > 0 || outboxToDelete.length > 0) {
+    const auditEntry: MusafirAuditLogEntry = {
+      id: generateId('aud'),
+      action: 'orphaned_records_cleaned',
+      actorId: actor.uid,
+      actorLabel: actor.label,
+      summary: `تنظيف السجلات اليتيمة: أرشفة ${tripsToArchive.length} رحلة و${archivedBookingsCount} حجز، وسم ${orphanedBookingsCount} حجز ذي قيد مالي كـ orphaned_provider، وإزالة ${outboxToDelete.length} عنصر Outbox (مع حفظ ${ledgerEntries.length} قيد في الدفتر المحاسبي دون تعديل).`,
+      createdAt: nowIso,
+    };
+
+    const db = await openMusafirDb();
+    if (!db) {
+      for (const at of tripsToArchive) {
+        memoryFallback.trips.set(at.id, at);
+      }
+      for (const ubk of bookingsToUpdate) {
+        memoryFallback.bookings.set(ubk.id, ubk);
+      }
+      for (const ob of outboxToDelete) {
+        memoryFallback.outbox.delete(ob.opId);
+      }
+      memoryFallback.auditLogs.set(auditEntry.id, auditEntry);
+    } else {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(
+          [STORE_TRIPS, STORE_BOOKINGS, STORE_OUTBOX, STORE_AUDIT_LOGS],
+          'readwrite',
+        );
+        const tripsStore = tx.objectStore(STORE_TRIPS);
+        for (const at of tripsToArchive) {
+          tripsStore.put(at);
+        }
+        const bookingsStore = tx.objectStore(STORE_BOOKINGS);
+        for (const ubk of bookingsToUpdate) {
+          bookingsStore.put(ubk);
+        }
+        const outboxStore = tx.objectStore(STORE_OUTBOX);
+        for (const ob of outboxToDelete) {
+          outboxStore.delete(ob.opId);
+        }
+        tx.objectStore(STORE_AUDIT_LOGS).put(auditEntry);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error ?? new Error('Cleanup orphaned records failed'));
+      });
+    }
+  }
+
+  // Always propagate orphaned trips & bookings to Firestore so refreshAll() stops restoring them
+  let cloudArchivedTripsCount = 0;
+  let cloudUpdatedBookingsCount = 0;
+  let cloudFailedCount = 0;
+  try {
+    const { syncOrphanedTripsAndBookingsToCloud } = await import('./musafirAuth');
+    const cloudSync = await syncOrphanedTripsAndBookingsToCloud({
+      tripIdsToArchive: allOrphanedTrips
+        .filter((t) => !isSandboxTripRecord(t) && !isSeedMusafirTripId(t.id))
+        .map((t) => t.id),
+      bookingsToUpdate: allOrphanedBookingsForCloud.map((bk) => ({
+        id: bk.id,
+        isArchived: bk.isArchived,
+        archivedAt: bk.archivedAt,
+        archivedBy: bk.archivedBy,
+        orphanedAt: bk.orphanedAt ?? nowIso,
+        orphanedReason: bk.orphanedReason ?? 'تنظيف تلقائي لسجل مرتبط بمكتب محذوف',
+      })),
+    });
+    cloudArchivedTripsCount = cloudSync.archivedTripsCount;
+    cloudUpdatedBookingsCount = cloudSync.updatedBookingsCount;
+    cloudFailedCount = cloudSync.failedCount;
+  } catch {
+    // non-fatal best-effort cloud sync
+  }
+
+  return {
+    ok: true,
+    message: `تم تنظيف السجلات اليتيمة: أرشفة ${tripsToArchive.length} رحلة و${archivedBookingsCount} حجز، وسم ${orphanedBookingsCount} حجز كـ orphaned_provider، وحذف ${outboxToDelete.length} عنصر Outbox — السحابة (Firestore): أرشفة ${cloudArchivedTripsCount} رحلة وتحديث ${cloudUpdatedBookingsCount} حجز${cloudFailedCount > 0 ? ` (تعذّر تحديث ${cloudFailedCount})` : ''} (قيود الدفتر المحفوظة: ${ledgerEntries.length}).`,
+    archivedTripsCount: tripsToArchive.length,
+    archivedBookingsCount,
+    orphanedBookingsCount,
+    removedOutboxCount: outboxToDelete.length,
+    preservedLedgerEntriesCount: ledgerEntries.length,
+    cloudArchivedTripsCount,
+    cloudUpdatedBookingsCount,
+    cloudFailedCount,
+  };
+}
+
+export interface DeleteAllMusafirTripsResult {
+  ok: boolean;
+  code?: 'FORBIDDEN';
+  message: string;
+  deletedLocalTripsCount?: number;
+  deletedManifestsCount?: number;
+  removedOutboxCount?: number;
+  cloudDeletedTripsCount?: number;
+  cloudFailedCount?: number;
+  cloudErrorMessage?: string;
+}
+
+/**
+ * Admin-only deletion of all existing/saved Musafir trips from both local storage (IndexedDB)
+ * and Cloud Firestore (`musafirTrips`), along with their manifests and pending trip Outbox items.
+ * Never deletes or modifies STORE_LEDGER_ENTRIES or historical booking audit records.
+ */
+export async function deleteAllMusafirTrips(
+  actor: MusafirActor,
+): Promise<DeleteAllMusafirTripsResult> {
+  const nowIso = new Date().toISOString();
+  if (!actor?.isAdmin) {
+    return {
+      ok: false,
+      code: 'FORBIDDEN',
+      message: 'حذف جميع الرحلات متاح لصاحب النظام (الأدمن) فقط.',
+    };
+  }
+
+  const [allTrips, allOutbox] = await Promise.all([
+    getMusafirTrips({ includeMockData: true, allowSeed: false }),
+    getMusafirOutboxItems(),
+  ]);
+  const tripIds = new Set(allTrips.map((t) => t.id));
+  const outboxToDelete = allOutbox.filter(
+    (item) => item.type.includes('trip') || (Boolean(item.tripId) && tripIds.has(item.tripId)),
+  );
+
+  let deletedManifestsCount = 0;
+  const db = await openMusafirDb();
+  if (!db) {
+    deletedManifestsCount = memoryFallback.manifests.size;
+    memoryFallback.trips.clear();
+    memoryFallback.manifests.clear();
+    for (const ob of outboxToDelete) {
+      memoryFallback.outbox.delete(ob.opId);
+    }
+    memoryFallback.seeded = true;
+    const auditId = generateId('aud');
+    memoryFallback.auditLogs.set(auditId, {
+      id: auditId,
+      action: 'trip_deleted',
+      actorId: actor.uid,
+      actorLabel: actor.label,
+      summary: `حذف شامل لجميع الرحلات المحفوظة (${allTrips.length} رحلة، ${deletedManifestsCount} كشف، ${outboxToDelete.length} عنصر Outbox) مع حفظ الدفتر المحاسبي.`,
+      createdAt: nowIso,
+    });
+  } else {
+    const manifestKeys = (await idbReqToPromise(
+      db.transaction(STORE_MANIFESTS, 'readonly').objectStore(STORE_MANIFESTS).getAllKeys(),
+    )) as IDBValidKey[];
+    deletedManifestsCount = manifestKeys.length;
+
+    const auditEntry: MusafirAuditLogEntry = {
+      id: generateId('aud'),
+      action: 'trip_deleted',
+      actorId: actor.uid,
+      actorLabel: actor.label,
+      summary: `حذف شامل لجميع الرحلات المحفوظة (${allTrips.length} رحلة، ${deletedManifestsCount} كشف، ${outboxToDelete.length} عنصر Outbox) مع حفظ الدفتر المحاسبي.`,
+      createdAt: nowIso,
+    };
+
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(
+        [STORE_TRIPS, STORE_MANIFESTS, STORE_OUTBOX, STORE_AUDIT_LOGS],
+        'readwrite',
+      );
+      tx.objectStore(STORE_TRIPS).clear();
+      tx.objectStore(STORE_MANIFESTS).clear();
+      const outboxStore = tx.objectStore(STORE_OUTBOX);
+      for (const ob of outboxToDelete) {
+        outboxStore.delete(ob.opId);
+      }
+      tx.objectStore(STORE_AUDIT_LOGS).put(auditEntry);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('Delete all trips failed'));
+    });
+  }
+
+  let cloudDeletedTripsCount = 0;
+  let cloudFailedCount = 0;
+  let cloudErrorMessage: string | undefined;
+  try {
+    const { deleteAllMusafirTripsFromCloud, persistMusafirHideMockFlag, persistMusafirSandboxFlag } =
+      await import('./musafirAuth');
+    persistMusafirSandboxFlag(false);
+    persistMusafirHideMockFlag(true);
+    const cloudRes = await deleteAllMusafirTripsFromCloud();
+    cloudDeletedTripsCount = cloudRes.deletedCount;
+    cloudFailedCount = cloudRes.failedCount;
+    if (!cloudRes.ok && cloudRes.errorMessage) {
+      cloudErrorMessage = cloudRes.errorMessage;
+    }
+  } catch (err) {
+    cloudErrorMessage = err instanceof Error ? err.message : String(err);
+  }
+
+  const cloudSummary = cloudErrorMessage
+    ? ` — تنبيه السحابة: ${cloudErrorMessage}`
+    : ` — السحابة (Firestore): حذف ${cloudDeletedTripsCount} رحلة.`;
+
+  return {
+    ok: true,
+    message: `تم حذف ${allTrips.length} رحلة محفوظة محلياً و${deletedManifestsCount} كشف و${outboxToDelete.length} عنصر Outbox${cloudSummary}`,
+    deletedLocalTripsCount: allTrips.length,
+    deletedManifestsCount,
+    removedOutboxCount: outboxToDelete.length,
+    cloudDeletedTripsCount,
+    cloudFailedCount,
+    cloudErrorMessage,
+  };
+}
+
+export interface DeleteSingleMusafirTripResult {
+  ok: boolean;
+  code?: 'FORBIDDEN';
+  message: string;
+  removedOutboxCount?: number;
+  cloudDeleted?: boolean;
+  cloudErrorMessage?: string;
+}
+
+/**
+ * Admin-only deletion of a single trip from local storage (IndexedDB) and Cloud Firestore (`musafirTrips`).
+ * Also removes its local manifest and pending Outbox operations referencing the trip,
+ * while preserving STORE_LEDGER_ENTRIES and historical booking audit records.
+ */
+export async function deleteSingleMusafirTripByAdmin(
+  trip: MusafirTrip,
+  actor: MusafirActor,
+): Promise<DeleteSingleMusafirTripResult> {
+  const nowIso = new Date().toISOString();
+  if (!actor?.isAdmin) {
+    return {
+      ok: false,
+      code: 'FORBIDDEN',
+      message: 'حذف الرحلة المباشر متاح لصاحب النظام (الأدمن) فقط.',
+    };
+  }
+
+  const tripId = trip.id.trim();
+  const routeLabel = `${getCityNameAr(trip.originCityId)} ← ${getCityNameAr(trip.destinationCityId)} (${trip.departureDate})`;
+  const allOutbox = await getMusafirOutboxItems();
+  const outboxToDelete = allOutbox.filter((item) => item.tripId === tripId);
+
+  const auditEntry: MusafirAuditLogEntry = {
+    id: generateId('aud'),
+    tripId,
+    action: 'trip_deleted',
+    actorId: actor.uid,
+    actorLabel: actor.label,
+    summary: `حذف رحلة مفردة (${trip.provider?.name || trip.providerId} — ${routeLabel}) وتنظيف ${outboxToDelete.length} عنصر Outbox مع حفظ الدفتر المحاسبي.`,
     createdAt: nowIso,
   };
 
   const db = await openMusafirDb();
   if (!db) {
-    memoryFallback.providers.delete(target.id);
-    for (const st of sandboxTripsToClean) {
-      memoryFallback.trips.delete(st.id);
-    }
-    for (const sb of sandboxBookingsToClean) {
-      memoryFallback.bookings.delete(sb.id);
+    memoryFallback.trips.delete(tripId);
+    memoryFallback.manifests.delete(tripId);
+    for (const ob of outboxToDelete) {
+      memoryFallback.outbox.delete(ob.opId);
     }
     memoryFallback.auditLogs.set(auditEntry.id, auditEntry);
-    return {
-      ok: true,
-      message: `تم حذف المزوّد «${target.name}»${sandboxTripsToClean.length > 0 ? ` وتنظيف ${sandboxTripsToClean.length} رحلة تجريبية` : ''} مع الحفاظ على السجلات الحقيقية.`,
-      removedSandboxTripsCount: sandboxTripsToClean.length,
-      preservedRealTripsCount: realTripsToPreserve.length,
-    };
+  } else {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(
+        [STORE_TRIPS, STORE_MANIFESTS, STORE_OUTBOX, STORE_AUDIT_LOGS],
+        'readwrite',
+      );
+      tx.objectStore(STORE_TRIPS).delete(tripId);
+      tx.objectStore(STORE_MANIFESTS).delete(tripId);
+      const outboxStore = tx.objectStore(STORE_OUTBOX);
+      for (const ob of outboxToDelete) {
+        outboxStore.delete(ob.opId);
+      }
+      tx.objectStore(STORE_AUDIT_LOGS).put(auditEntry);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('Delete single trip failed'));
+    });
   }
 
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(
-      [STORE_PROVIDERS, STORE_TRIPS, STORE_BOOKINGS, STORE_AUDIT_LOGS],
-      'readwrite',
-    );
-    tx.objectStore(STORE_PROVIDERS).delete(target.id);
-    const tripsStore = tx.objectStore(STORE_TRIPS);
-    for (const st of sandboxTripsToClean) {
-      tripsStore.delete(st.id);
+  let cloudDeleted = false;
+  let cloudErrorMessage: string | undefined;
+  if (!isSandboxTripRecord(trip) && !isSeedMusafirTripId(tripId)) {
+    try {
+      const { deleteSingleMusafirTripFromCloud } = await import('./musafirAuth');
+      const cloudRes = await deleteSingleMusafirTripFromCloud(tripId);
+      cloudDeleted = cloudRes.ok;
+      if (!cloudRes.ok && cloudRes.errorMessage) {
+        cloudErrorMessage = cloudRes.errorMessage;
+      }
+    } catch (err) {
+      cloudErrorMessage = err instanceof Error ? err.message : String(err);
     }
-    const bookingsStore = tx.objectStore(STORE_BOOKINGS);
-    for (const sb of sandboxBookingsToClean) {
-      bookingsStore.delete(sb.id);
-    }
-    tx.objectStore(STORE_AUDIT_LOGS).put(auditEntry);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error ?? new Error('Delete provider failed'));
-  });
+  } else {
+    cloudDeleted = true;
+  }
+
+  const cloudNote = cloudErrorMessage
+    ? ` — تنبيه السحابة: ${cloudErrorMessage}`
+    : !isSandboxTripRecord(trip) && !isSeedMusafirTripId(tripId)
+      ? ' وحُذفت من السحابة (Firestore).'
+      : ' (رحلة معاينة محلية).';
 
   return {
     ok: true,
-    message: `تم حذف المزوّد «${target.name}»${sandboxTripsToClean.length > 0 ? ` وتنظيف ${sandboxTripsToClean.length} رحلة تجريبية` : ''} وتسجيل العملية في التدقيق.`,
-    removedSandboxTripsCount: sandboxTripsToClean.length,
-    preservedRealTripsCount: realTripsToPreserve.length,
+    message: `تم حذف الرحلة «${routeLabel}»${cloudNote}`,
+    removedOutboxCount: outboxToDelete.length,
+    cloudDeleted,
+    cloudErrorMessage,
   };
 }
 
@@ -8219,6 +9774,7 @@ export async function deleteOrArchiveMusafirBooking(
     status: 'pending',
     attempts: 0,
     createdAt: nowIso,
+    updatedAt: nowIso,
   };
 
   const db = await openMusafirDb();

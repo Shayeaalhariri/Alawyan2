@@ -330,16 +330,14 @@ export function calculateTripCommissionBreakdown(
 
 /**
  * Initial settlement status rules:
- * - Pending negotiation is always 'unsettled'.
- * - Platform collections settle upon receipt ('settled').
- * - Office / Driver cash collections remain 'unsettled' until reconciled with the platform.
+ * - Every newly created booking (including platform collections before payment confirmation)
+ *   starts strictly as 'unsettled' until payment/settlement is explicitly confirmed.
  */
 export function resolveInitialSettlementStatus(
-  collectedBy: CollectedBy,
-  isNegotiationPending: boolean,
+  _collectedBy: CollectedBy,
+  _isNegotiationPending: boolean,
 ): SettlementStatus {
-  if (isNegotiationPending) return 'unsettled';
-  return collectedBy === 'platform' ? 'settled' : 'unsettled';
+  return 'unsettled';
 }
 
 const ALLOWED_SETTLEMENT_TRANSITIONS: Record<SettlementStatus, SettlementStatus[]> = {

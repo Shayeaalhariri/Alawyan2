@@ -19,7 +19,6 @@ import {
 } from '../storage/musafirAuth';
 import {
   acceptMusafirBooking,
-  bookMusafirAtomic,
   deleteOrArchiveMusafirBooking,
   markMusafirBookingNoShow,
   rejectMusafirBooking,
@@ -27,6 +26,7 @@ import {
   updateMusafirBookingSeats,
   type MusafirActor,
 } from '../storage/musafirDb';
+import { submitMusafirBookingDirectToCloud } from '../storage/musafirSync';
 import {
   BOOKING_STATUS_LABELS,
   CUSTOMER_TYPE_LABELS,
@@ -166,6 +166,13 @@ export function AgencyOrdersPage({
     const matchedAll: MusafirBooking[] = [];
     const ownerMismatched: MusafirBooking[] = [];
     for (const b of bookings) {
+      if (
+        b.isArchived ||
+        b.orphanedProvider ||
+        b.providerLifecycleStatus === 'orphaned_provider'
+      ) {
+        continue;
+      }
       const reason = classifyBookingProviderMatch(b, provider, providerTripIds);
       if (reason === 'match') matchedAll.push(b);
       else if (reason === 'owner_uid_mismatch') ownerMismatched.push(b);
@@ -371,8 +378,8 @@ export function AgencyOrdersPage({
       initialPaidAmount = 0;
     }
     setWalkInError(null);
-    const res = await bookMusafirAtomic({
-      tripId: activeWalkInTrip.id,
+    const res = await submitMusafirBookingDirectToCloud({
+      trip: activeWalkInTrip,
       kind: 'seat',
       customerType: 'walk_in',
       channel: 'office_walk_in',
@@ -388,25 +395,12 @@ export function AgencyOrdersPage({
         dropoffCityId: activeWalkInTrip.destinationCityId,
       },
       collectedByOverride: 'office',
-      paymentMode: walkInPaymentMode,
-      paymentMethod: walkInPaymentMode === 'credit' ? 'credit' : walkInPaymentMethod,
-      initialPaidAmount,
-      transferRef:
-        walkInPaymentMode !== 'credit' && walkInPaymentMethod === 'transfer'
-          ? walkInTransferRef.trim() || undefined
-          : undefined,
-      transferProvider:
-        walkInPaymentMode !== 'credit' && walkInPaymentMethod === 'transfer'
-          ? walkInTransferProvider.trim() || undefined
-          : undefined,
-      paymentDueDate: walkInPaymentMode !== 'full' ? walkInDueDate || undefined : undefined,
-      expectedVersion: activeWalkInTrip.version,
     });
     if (!res.ok) {
       setWalkInError(res.message);
       return;
     }
-    onNotify(`تم تسجيل زبون شباك بنجاح على المقعد ${chosenSeat} — مرجع ${res.booking.referenceCode}.`);
+    onNotify(`تم تسجيل وإرسال حجز الشباك مباشرة على المقعد ${chosenSeat} — مرجع ${res.booking.referenceCode}.`);
     setWalkInOpen(false);
     await onRefresh();
   };

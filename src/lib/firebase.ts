@@ -16,9 +16,10 @@ const app = initializeApp(firebaseConfig);
 export const db = initializeFirestore(
   app,
   {
-    // Force HTTPS long-polling so proxied/sandboxed iframes don't fail the initial
-    // WebChannel handshake and log "Could not reach Cloud Firestore backend (unavailable)".
-    experimentalForceLongPolling: true,
+    // Prefer HTTP/2 streaming when available and automatically fall back to long-polling
+    // behind buffering proxies (with a 20s timeout so proxies don't drop hanging GETs).
+    experimentalAutoDetectLongPolling: true,
+    experimentalLongPollingOptions: { timeoutSeconds: 20 },
     ignoreUndefinedProperties: true,
     localCache: persistentLocalCache({
       tabManager: persistentMultipleTabManager(),
@@ -28,15 +29,31 @@ export const db = initializeFirestore(
 );
 
 if (typeof window !== 'undefined') {
+  let networkDisabled = false;
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    networkDisabled = true;
     void disableNetwork(db).catch(() => {});
   }
   window.addEventListener('offline', () => {
-    void disableNetwork(db).catch(() => {});
+    if (!networkDisabled) {
+      networkDisabled = true;
+      void disableNetwork(db).catch(() => {});
+    }
   });
   window.addEventListener('online', () => {
-    void enableNetwork(db).catch(() => {});
+    if (networkDisabled) {
+      networkDisabled = false;
+      void enableNetwork(db).catch(() => {});
+    }
   });
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && navigator.onLine && networkDisabled) {
+        networkDisabled = false;
+        void enableNetwork(db).catch(() => {});
+      }
+    });
+  }
 }
 
 export const auth = getAuth(app);

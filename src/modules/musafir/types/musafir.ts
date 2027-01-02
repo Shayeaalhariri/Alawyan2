@@ -317,6 +317,8 @@ export interface MusafirTrip {
   publicationStatus?: TripPublicationStatus;
   requiredDocumentType?: RequiredDocumentType;
   archivedAt?: string;
+  orphanedProvider?: boolean;
+  orphanedAt?: string;
   commissionMode?: CommissionMode;
   commissionValue?: number;
   commissionCurrency?: CurrencyCode;
@@ -574,6 +576,13 @@ export interface MusafirBooking {
   paymentConfirmedBy?: string;
   banksSnapshot?: MusafirBankAccount[];
   cancelledReason?: string;
+  isArchived?: boolean;
+  archivedAt?: string;
+  archivedBy?: string;
+  orphanedProvider?: boolean;
+  providerLifecycleStatus?: 'active' | 'orphaned_provider';
+  orphanedAt?: string;
+  orphanedReason?: string;
 }
 
 export interface MusafirManifest {
@@ -631,6 +640,8 @@ export interface MusafirManifest {
 export type AuditLogAction =
   | 'booking_created'
   | 'booking_cancelled'
+  | 'booking_archived'
+  | 'booking_deleted'
   | 'booking_seats_updated'
   | 'booking_accepted'
   | 'booking_rejected'
@@ -645,6 +656,8 @@ export type AuditLogAction =
   | 'provider_updated'
   | 'provider_status_changed'
   | 'provider_deleted'
+  | 'provider_orphaned_records'
+  | 'orphaned_records_cleaned'
   | 'provider_delete_denied'
   | 'provider_create_denied'
   | 'provider_linked'
@@ -716,6 +729,7 @@ export type OutboxOperationType =
   | 'delete_trip'
   | 'create_booking'
   | 'cancel_booking'
+  | 'delete_booking'
   | 'update_booking_seats'
   | 'update_settlement'
   | 'upload_document'
@@ -867,6 +881,8 @@ export const SETTLEMENT_STATUS_LABELS: Record<SettlementStatus, string> = {
 export const AUDIT_ACTION_LABELS: Record<AuditLogAction, string> = {
   booking_created: 'إنشاء حجز مقعد',
   booking_cancelled: 'إلغاء حجز مقعد',
+  booking_archived: 'أرشفة حجز مقعد',
+  booking_deleted: 'حذف حجز مقعد',
   booking_seats_updated: 'تعديل مقاعد حجز قائم',
   booking_accepted: 'قبول طلب حجز',
   booking_rejected: 'رفض طلب حجز',
@@ -881,6 +897,8 @@ export const AUDIT_ACTION_LABELS: Record<AuditLogAction, string> = {
   provider_updated: 'تحديث بيانات مزوّد',
   provider_status_changed: 'تغيير حالة تفعيل مزوّد',
   provider_deleted: 'حذف مزوّد (بصلاحية المسؤول)',
+  provider_orphaned_records: 'فصل/أرشفة سجلات مكتب محذوف (orphaned_provider)',
+  orphaned_records_cleaned: 'تنظيف السجلات اليتيمة وعناصر Outbox',
   provider_delete_denied: 'محاولة حذف مزوّد مرفوضة',
   provider_create_denied: 'محاولة إضافة مزوّد مرفوضة',
   provider_linked: 'اكتمال ربط حساب مزوّد فعلي',

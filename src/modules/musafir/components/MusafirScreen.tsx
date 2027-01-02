@@ -21,15 +21,18 @@ import {
   X,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
-import { MUSAFIR_CITIES } from '../data/mockMusafirData';
+import { getCityNameAr, MUSAFIR_CITIES } from '../data/mockMusafirData';
 import {
+  fetchCloudMusafirBookingsForPassenger,
   fetchCloudMusafirBookingsForProvider,
   fetchPublishedCloudMusafirTrips,
   isMusafirProductionEnv,
   isRealFirebaseProviderMode,
   matchProviderForFirebaseUser,
+  persistMusafirHideMockFlag,
   persistMusafirSandboxFlag,
   readCachedMusafirAdminSession,
+  readMusafirHideMockFlag,
   readMusafirSandboxFlag,
   resolveProviderLinkStatus,
   resolveVerifiedMusafirAdminSession,
@@ -42,7 +45,10 @@ import {
 import {
   cacheCloudMusafirTrips,
   cancelMusafirBooking,
+  deleteAllMusafirTrips,
+  deleteSingleMusafirTripByAdmin,
   expireTimedOutMusafirBookings,
+  getDeletedMusafirProviderIds,
   getMusafirAuditLogs,
   getMusafirBookings,
   getMusafirInquiryMessages,
@@ -53,12 +59,12 @@ import {
   getMusafirProviders,
   getMusafirTrips,
   persistActiveProviderId,
+  pruneRemovedCloudMusafirTrips,
   purgeSandboxMusafirProviders,
   readStoredActiveProviderId,
   reconcileHistoricalBookingsToLedger,
   resetMusafirDemoData,
   updateBookingSettlementStatus,
-  upsertCloudMusafirBookings,
   type MusafirActor,
 } from '../storage/musafirDb';
 import {
@@ -143,6 +149,7 @@ export default function MusafirScreen({
 }: MusafirScreenProps) {
   const [trips, setTrips] = useState<MusafirTrip[]>([]);
   const [providers, setProviders] = useState<MusafirProvider[]>([]);
+  const [deletedProviderIds, setDeletedProviderIds] = useState<string[]>([]);
   const [bookings, setBookings] = useState<MusafirBooking[]>([]);
   const [ledgerEntries, setLedgerEntries] = useState<MusafirLedgerEntry[]>([]);
   const [inquiryThreads, setInquiryThreads] = useState<MusafirInquiryThread[]>([]);
@@ -188,6 +195,10 @@ export default function MusafirScreen({
   const [bookingsSyncDiag, setBookingsSyncDiag] = useState<MusafirBookingsSyncDiag | null>(null);
   const [uiUpdateCheck, setUiUpdateCheck] = useState<MusafirUiUpdateCheck | null>(null);
   const [uiUpdateDismissed, setUiUpdateDismissed] = useState(false);
+  const [deleteAllTripsModalOpen, setDeleteAllTripsModalOpen] = useState(false);
+  const [deletingAllTrips, setDeletingAllTrips] = useState(false);
+  const [pendingDeleteTrip, setPendingDeleteTrip] = useState<MusafirTrip | null>(null);
+  const [deletingSingleTrip, setDeletingSingleTrip] = useState(false);
 
   const notifyStatus = useCallback(
     (text: string, tone: 'info' | 'error' | 'warning' = 'info') => {
@@ -255,6 +266,7 @@ export default function MusafirScreen({
     await expireTimedOutMusafirBookings();
     const [
       loadedProviders,
+      loadedDeletedProviderIds,
       loadedBookings,
       loadedLedgerEntries,
       loadedInquiryThreads,
@@ -267,6 +279,7 @@ export default function MusafirScreen({
         allowSeed: false,
         includeSandbox: false,
       }),
+      getDeletedMusafirProviderIds(),
       getMusafirBookings(),
       getMusafirLedgerEntries(),
       getMusafirInquiryThreads(),
@@ -275,6 +288,13 @@ export default function MusafirScreen({
       getMusafirOutboxItems(),
       getMusafirTrips({ includeMockData: false, allowSeed: false }),
     ]);
+
+    const deletedProviderIdSet = new Set(loadedDeletedProviderIds);
+    const isProviderRemoved = (providerId?: string) => {
+      const clean = (providerId ?? '').trim();
+      if (!clean) return false;
+      return deletedProviderIdSet.has(clean);
+    };
 
     const targetProviderOwnerUid =
       firebaseProviderUser?.uid?.trim() ||
@@ -287,20 +307,70 @@ export default function MusafirScreen({
       ? await fetchPublishedCloudMusafirTrips(loadedProviders, {
           providerOwnerUid: targetProviderOwnerUid || undefined,
         })
-      : { ok: false, trips: [] as MusafirTrip[], permissionDenied: false, offline: true };
+      : {
+          ok: false,
+          trips: [] as MusafirTrip[],
+          permissionDenied: false,
+          offline: true,
+          publicQueryOk: false,
+          ownQueryOk: false,
+        };
 
     const pendingDeletedTripIds = new Set(
       loadedOutbox
         .filter((o) => o.type === 'delete_trip' && o.status !== 'synced')
         .map((o) => o.tripId),
     );
+    const pendingLocalTripMutationIds = new Set(
+      loadedOutbox
+        .filter(
+          (o) =>
+            (o.type === 'create_trip' ||
+              o.type === 'update_trip' ||
+              o.type === 'toggle_trip_publication') &&
+            o.status !== 'synced',
+        )
+        .map((o) => o.tripId),
+    );
+    const cloudTripIds = new Set(cloudRes.trips.map((ct) => ct.id));
+    const canPruneCloudTrips = cloudRes.ok && cloudRes.publicQueryOk === true;
+    const staleCloudTripIds: string[] = [];
+
     const realTripsMap = new Map<string, MusafirTrip>();
     for (const t of localRealTrips) {
+      if (canPruneCloudTrips && !cloudTripIds.has(t.id) && !pendingLocalTripMutationIds.has(t.id)) {
+        const isOwnUnverifiedDraft =
+          Boolean(targetProviderOwnerUid) &&
+          (t.providerOwnerUid === targetProviderOwnerUid ||
+            t.provider?.ownerUid === targetProviderOwnerUid) &&
+          ((t.publicationStatus ?? 'published') !== 'published' || t.cloudSyncStatus !== 'synced') &&
+          cloudRes.ownQueryOk !== true;
+        if (!isOwnUnverifiedDraft) {
+          staleCloudTripIds.push(t.id);
+          continue;
+        }
+      }
       realTripsMap.set(t.id, t);
     }
     for (const ct of cloudRes.trips) {
       if (pendingDeletedTripIds.has(ct.id)) continue;
+      const isCloudTripOrphaned =
+        ct.orphanedProvider === true ||
+        ct.publicationStatus === 'archived' ||
+        isProviderRemoved(ct.providerId);
       const prevLocal = realTripsMap.get(ct.id);
+      if (isCloudTripOrphaned) {
+        if (prevLocal) {
+          realTripsMap.set(ct.id, {
+            ...prevLocal,
+            publicationStatus: 'archived',
+            archivedAt: prevLocal.archivedAt ?? ct.archivedAt,
+            orphanedProvider: true,
+            orphanedAt: prevLocal.orphanedAt ?? ct.orphanedAt,
+          });
+        }
+        continue;
+      }
       if (prevLocal) {
         const mergedPubStatus =
           ct.publicationStatus === 'paused' &&
@@ -356,14 +426,18 @@ export default function MusafirScreen({
       `${a.departureDate} ${a.departureTime}`.localeCompare(`${b.departureDate} ${b.departureTime}`),
     );
 
+    if (staleCloudTripIds.length > 0) {
+      await pruneRemovedCloudMusafirTrips(staleCloudTripIds);
+    }
+
     if (mergedRealTrips.length > 0) {
       await cacheCloudMusafirTrips(mergedRealTrips);
     }
 
-    // Pull real cloud bookings for the signed-in provider (or admin) so incoming
-    // orders placed on other devices/sessions appear alongside the cloud trip state.
-    let mergedBookings = loadedBookings;
-    if (targetProviderOwnerUid || verifiedAdminSession?.isAdmin) {
+    // Cloud-first bookings: pull directly from Firestore for the office/admin AND the current passenger.
+    // Passenger bookings placed directly via submitMusafirBookingDirectToCloud are NOT saved locally.
+    const cloudBookingsById = new Map<string, MusafirBooking>();
+    if (isOnline && (targetProviderOwnerUid || verifiedAdminSession?.isAdmin)) {
       const cloudBookingsRes = await fetchCloudMusafirBookingsForProvider(
         loadedProviders,
         mergedRealTrips,
@@ -381,33 +455,88 @@ export default function MusafirScreen({
         source: cloudBookingsRes.source,
         checkedAt: new Date().toISOString(),
       });
-      if (cloudBookingsRes.ok && cloudBookingsRes.bookings.length > 0) {
-        await upsertCloudMusafirBookings(cloudBookingsRes.bookings);
-        const byId = new Map<string, MusafirBooking>();
-        for (const lb of loadedBookings) {
-          byId.set(lb.id, lb);
-        }
+      if (cloudBookingsRes.ok) {
         for (const cb of cloudBookingsRes.bookings) {
-          const existingLocal = byId.get(cb.id);
-          if (existingLocal && existingLocal.syncState !== 'synced') {
-            continue;
-          }
-          byId.set(cb.id, {
-            ...existingLocal,
-            ...cb,
-            routeSummary: cb.routeSummary || existingLocal?.routeSummary || cb.tripId,
-            departureDate: cb.departureDate || existingLocal?.departureDate || '',
-            departureTime: cb.departureTime || existingLocal?.departureTime || '',
-            vehicleLabel: cb.vehicleLabel || existingLocal?.vehicleLabel || '',
-            syncState: 'synced',
-          });
+          cloudBookingsById.set(cb.id, cb);
         }
-        mergedBookings = Array.from(byId.values()).sort((a, b) =>
-          b.createdAt.localeCompare(a.createdAt),
-        );
       }
     } else {
       setBookingsSyncDiag(null);
+    }
+
+    if (isOnline) {
+      const passengerCloudRes = await fetchCloudMusafirBookingsForPassenger(
+        loadedProviders,
+        mergedRealTrips,
+      );
+      if (passengerCloudRes.ok) {
+        for (const cb of passengerCloudRes.bookings) {
+          if (!cloudBookingsById.has(cb.id)) {
+            cloudBookingsById.set(cb.id, cb);
+          }
+        }
+      }
+    }
+
+    const activeOutboxBookingIds = new Set(
+      loadedOutbox
+        .filter((o) => o.type === 'create_booking' && o.status !== 'synced')
+        .map((o) => o.bookingId),
+    );
+    const localPendingFallbackBookings = loadedBookings.filter(
+      (lb) =>
+        (lb.syncState === 'pending_sync' || lb.syncState === 'conflict') &&
+        activeOutboxBookingIds.has(lb.id) &&
+        !lb.orphanedProvider &&
+        lb.providerLifecycleStatus !== 'orphaned_provider' &&
+        !lb.isArchived &&
+        !isProviderRemoved(lb.providerId),
+    );
+
+    let mergedBookings = loadedBookings;
+    if (cloudBookingsById.size > 0) {
+      const normalizedCloudBookings: MusafirBooking[] = Array.from(
+        cloudBookingsById.values(),
+      ).map((cb) => {
+        const isOrphanOrDeleted =
+          cb.orphanedProvider === true ||
+          cb.providerLifecycleStatus === 'orphaned_provider' ||
+          isProviderRemoved(cb.providerId);
+        if (!isOrphanOrDeleted) return cb;
+        return {
+          ...cb,
+          isArchived: cb.financials.settlementStatus === 'settled' ? cb.isArchived : true,
+          orphanedProvider: true,
+          providerLifecycleStatus: 'orphaned_provider',
+          orphanedAt: cb.orphanedAt ?? new Date().toISOString(),
+          orphanedReason: cb.orphanedReason ?? 'مكتب محذوف',
+        };
+      });
+      const byId = new Map<string, MusafirBooking>();
+      // Keep historical local records strictly for admin audit inspection; for regular passengers preserve active pending Outbox fallback bookings
+      if (verifiedAdminSession?.isAdmin) {
+        for (const lb of loadedBookings) {
+          byId.set(lb.id, lb);
+        }
+      } else {
+        for (const lb of localPendingFallbackBookings) {
+          byId.set(lb.id, lb);
+        }
+      }
+      for (const cb of normalizedCloudBookings) {
+        byId.set(cb.id, {
+          ...byId.get(cb.id),
+          ...cb,
+          syncState: 'synced',
+        });
+      }
+      mergedBookings = Array.from(byId.values()).sort((a, b) =>
+        b.createdAt.localeCompare(a.createdAt),
+      );
+    } else if (isOnline && !verifiedAdminSession?.isAdmin) {
+      mergedBookings = localPendingFallbackBookings.sort((a, b) =>
+        b.createdAt.localeCompare(a.createdAt),
+      );
     }
 
     const realExists = mergedRealTrips.length > 0;
@@ -415,6 +544,7 @@ export default function MusafirScreen({
       isProduction: isProdEnv,
       hasRealTrips: realExists,
       sandboxExplicitlyEnabled: sandboxEnabled,
+      autoMockSuppressed: readMusafirHideMockFlag() || cloudRes.publicQueryOk === true,
     });
 
     const finalTrips = allowMocks
@@ -425,6 +555,7 @@ export default function MusafirScreen({
     setShowingMockTrips(allowMocks);
     setTrips(finalTrips);
     setProviders(loadedProviders);
+    setDeletedProviderIds(loadedDeletedProviderIds);
     setBookings(mergedBookings);
     setLedgerEntries(loadedLedgerEntries);
     setInquiryThreads(loadedInquiryThreads);
@@ -444,6 +575,29 @@ export default function MusafirScreen({
   useEffect(() => {
     void refreshAll();
   }, [refreshAll]);
+
+  useEffect(() => {
+    if (workspaceMode === 'orders' && isOnline) {
+      void refreshAll();
+    }
+  }, [workspaceMode, isOnline, refreshAll]);
+
+  // Keep passenger/provider views fresh when returning to the browser tab after admin deletes trips elsewhere
+  useEffect(() => {
+    if (typeof document === 'undefined' || !isOnline) return;
+    let lastCheckedAt = Date.now();
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') return;
+      const now = Date.now();
+      if (now - lastCheckedAt < 10_000) return;
+      lastCheckedAt = now;
+      void refreshAll();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [isOnline, refreshAll]);
 
   const firebaseMatch = useMemo(
     () =>
@@ -568,6 +722,7 @@ export default function MusafirScreen({
   const handleToggleSandboxPreview = (next: boolean) => {
     setSandboxEnabled(next);
     persistMusafirSandboxFlag(next);
+    persistMusafirHideMockFlag(!next);
   };
 
   const activeBookingTrip = useMemo(
@@ -680,9 +835,20 @@ export default function MusafirScreen({
     };
   }, [initialInquiryTarget, loading, inquiryThreads, trips, providers, notifyStatus, onConsumeInquiryTarget]);
 
+  const deletedProviderIdSet = useMemo(
+    () => new Set(deletedProviderIds),
+    [deletedProviderIds],
+  );
+
   const filteredTrips = useMemo(() => {
     return trips.filter((trip) => {
-      if ((trip.publicationStatus ?? 'published') !== 'published') {
+      const removedProvider =
+        Boolean(trip.providerId) && deletedProviderIdSet.has(trip.providerId);
+      if (
+        trip.orphanedProvider ||
+        removedProvider ||
+        (trip.publicationStatus ?? 'published') !== 'published'
+      ) {
         return false;
       }
       if (providerFilter === 'agency') {
@@ -716,11 +882,26 @@ export default function MusafirScreen({
 
       return true;
     });
-  }, [trips, providerFilter, originCityId, destinationCityId, travelDate]);
+  }, [trips, providerFilter, originCityId, destinationCityId, travelDate, deletedProviderIdSet]);
+
+  const passengerVisibleBookings = useMemo(
+    () =>
+      bookings.filter((b) => {
+        const removedProvider =
+          Boolean(b.providerId) && deletedProviderIdSet.has(b.providerId);
+        return (
+          !b.orphanedProvider &&
+          b.providerLifecycleStatus !== 'orphaned_provider' &&
+          !b.isArchived &&
+          !removedProvider
+        );
+      }),
+    [bookings, deletedProviderIdSet],
+  );
 
   const activeBookingsCount = useMemo(
-    () => bookings.filter((b) => b.status !== 'cancelled').length,
-    [bookings],
+    () => passengerVisibleBookings.filter((b) => b.status !== 'cancelled').length,
+    [passengerVisibleBookings],
   );
 
   const pendingSyncCount = useMemo(
@@ -805,7 +986,15 @@ export default function MusafirScreen({
       const adapter = createFirestoreMusafirAdapter();
       const res = await syncSingleBookingOutbox(bookingId, adapter, { isOnline });
       if (res.status === 'synced') {
-        notifyStatus(res.message, 'info');
+        notifyStatus(
+          isSystemOwner ? res.message : 'تم إرسال حجزك بنجاح إلى المكتب.',
+          'info',
+        );
+      } else if (!isSystemOwner) {
+        notifyStatus(
+          'تم حفظ حجزك محلياً، وجارٍ متابعة الإرسال مع المكتب.',
+          'warning',
+        );
       } else if (res.status === 'pending') {
         notifyStatus(
           `${res.code ? `[${res.code}] ` : ''}${res.message}`,
@@ -827,10 +1016,56 @@ export default function MusafirScreen({
   };
 
   const handleResetDemo = async () => {
+    persistMusafirHideMockFlag(false);
     await resetMusafirDemoData();
     setLastSyncSummary(null);
     notifyStatus('تمت إعادة ضبط بيانات مسافر التجريبية (IndexedDB المستقلة فقط).');
     await refreshAll();
+  };
+
+  const handleConfirmDeleteAllTrips = async () => {
+    if (!isSystemOwner || deletingAllTrips) return;
+    setDeletingAllTrips(true);
+    try {
+      const res = await deleteAllMusafirTrips(adminActor);
+      setSandboxEnabled(false);
+      setDeleteAllTripsModalOpen(false);
+      setLastSyncSummary(null);
+      notifyStatus(
+        res.message,
+        !res.ok || res.cloudErrorMessage ? 'warning' : 'info',
+      );
+      await refreshAll();
+    } catch (err) {
+      notifyStatus(
+        `تعذّر حذف الرحلات: ${err instanceof Error ? err.message : String(err)}`,
+        'error',
+      );
+    } finally {
+      setDeletingAllTrips(false);
+    }
+  };
+
+  const handleConfirmDeleteSingleTrip = async () => {
+    if (!isSystemOwner || !pendingDeleteTrip || deletingSingleTrip) return;
+    setDeletingSingleTrip(true);
+    try {
+      const target = pendingDeleteTrip;
+      const res = await deleteSingleMusafirTripByAdmin(target, adminActor);
+      setPendingDeleteTrip(null);
+      notifyStatus(
+        res.message,
+        !res.ok || res.cloudErrorMessage ? 'warning' : 'info',
+      );
+      await refreshAll();
+    } catch (err) {
+      notifyStatus(
+        `تعذّر حذف الرحلة: ${err instanceof Error ? err.message : String(err)}`,
+        'error',
+      );
+    } finally {
+      setDeletingSingleTrip(false);
+    }
   };
 
   return (
@@ -846,7 +1081,7 @@ export default function MusafirScreen({
             <span aria-hidden="true">·</span>
             <span className="inline-flex items-center gap-1 text-teal-800 dark:text-teal-300 font-medium">
               <Database className="w-3.5 h-3.5" />
-              {isOnline ? 'حفظ فوري أوفلاين + Outbox' : 'وضع أوفلاين / طيران نشط'}
+              {isOnline ? 'إرسال مباشر للمكتب عبر الخادم' : 'لا يوجد اتصال بالإنترنت'}
             </span>
             <span aria-hidden="true">·</span>
             <span className="font-mono-tabular text-[11px] text-slate-500 dark:text-slate-400">
@@ -1264,16 +1499,29 @@ export default function MusafirScreen({
                 })}
               </div>
 
-              {(providerFilter !== 'all' || originCityId || destinationCityId || travelDate) && (
-                <button
-                  type="button"
-                  onClick={handleResetFilters}
-                  className="text-xs font-semibold text-slate-600 dark:text-slate-400 hover:text-teal-700 dark:hover:text-teal-400 flex items-center gap-1 cursor-pointer"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  <span>مسح الفلاتر</span>
-                </button>
-              )}
+              <div className="flex flex-wrap items-center gap-2">
+                {(providerFilter !== 'all' || originCityId || destinationCityId || travelDate) && (
+                  <button
+                    type="button"
+                    onClick={handleResetFilters}
+                    className="text-xs font-semibold text-slate-600 dark:text-slate-400 hover:text-teal-700 dark:hover:text-teal-400 flex items-center gap-1 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>مسح الفلاتر</span>
+                  </button>
+                )}
+                {isSystemOwner && (
+                  <button
+                    type="button"
+                    onClick={() => setDeleteAllTripsModalOpen(true)}
+                    disabled={deletingAllTrips}
+                    className="min-h-[38px] px-3 rounded-lg border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-950/70 text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>حذف جميع الرحلات</span>
+                  </button>
+                )}
+              </div>
             </div>
           </div>
 
@@ -1353,6 +1601,7 @@ export default function MusafirScreen({
                   onOpenManifest={(t) => {
                     void handleOpenManifest(t);
                   }}
+                  onDeleteTrip={isSystemOwner ? (t) => setPendingDeleteTrip(t) : undefined}
                 />
               ))}
             </div>
@@ -1391,7 +1640,7 @@ export default function MusafirScreen({
         </>
       ) : viewTab === 'bookings' ? (
         <div className="space-y-3">
-          {bookings.length === 0 ? (
+          {passengerVisibleBookings.length === 0 ? (
             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-8 text-center space-y-2">
               <ClipboardList className="w-8 h-8 mx-auto text-slate-400" />
               <p className="text-sm font-bold text-slate-900 dark:text-white">
@@ -1402,7 +1651,7 @@ export default function MusafirScreen({
               </p>
             </div>
           ) : (
-            bookings.map((bk) => {
+            passengerVisibleBookings.map((bk) => {
               const outboxItem = outboxItems.find(
                 (o) =>
                   o.type === 'create_booking' &&
@@ -1461,11 +1710,13 @@ export default function MusafirScreen({
                       >
                         {isCloudSynced
                           ? 'مزامَن سحابياً مع المكتب'
-                          : isSyncConflict
-                            ? `تعارض إرسال${syncCode ? ` (${syncCode})` : ''}`
-                            : isSyncFailed
-                              ? `تعذّر الإرسال للمكتب${syncCode ? ` (${syncCode})` : ''}`
-                              : 'بانتظار المزامنة (Outbox)'}
+                          : !isSystemOwner
+                            ? 'محفوظ محلياً · جارٍ المتابعة مع المكتب'
+                            : isSyncConflict
+                              ? `تعارض إرسال${syncCode ? ` (${syncCode})` : ''}`
+                              : isSyncFailed
+                                ? `تعذّر الإرسال للمكتب${syncCode ? ` (${syncCode})` : ''}`
+                                : 'بانتظار المزامنة (Outbox)'}
                       </span>
                     </div>
 
@@ -1523,8 +1774,14 @@ export default function MusafirScreen({
                             : 'border-amber-200 dark:border-amber-900 bg-amber-50/70 dark:bg-amber-950/35 text-amber-900 dark:text-amber-200'
                         }`}
                       >
-                        <span className="font-bold">محفوظ محلياً (IndexedDB) — لم يصل للمكتب بعد. </span>
-                        {syncErrorText && <span>{syncErrorText}</span>}
+                        {isSystemOwner ? (
+                          <>
+                            <span className="font-bold">محفوظ محلياً (IndexedDB) — لم يصل للمكتب بعد. </span>
+                            {syncErrorText && <span>{syncErrorText}</span>}
+                          </>
+                        ) : (
+                          <span>تم حفظ حجزك محلياً، وجارٍ متابعة الإرسال مع المكتب.</span>
+                        )}
                       </div>
                     )}
                   </div>
@@ -1593,8 +1850,12 @@ export default function MusafirScreen({
           syncing={syncing}
           isOnline={isOnline}
           lastSyncSummary={lastSyncSummary}
+          adminActor={adminActor}
           onSyncNow={() => {
             void handleSyncNow();
+          }}
+          onRecordsCleaned={() => {
+            void refreshAll();
           }}
         />
       ) : null}
@@ -1629,6 +1890,8 @@ export default function MusafirScreen({
         <MusafirBookingModal
           trip={activeBookingTrip}
           currentUser={currentUser}
+          existingBookings={bookings}
+          isAdmin={isSystemOwner}
           inquiryThreadId={activeBookingInquiryThreadId ?? undefined}
           requiredDocumentType={activeBookingRequiredDocType}
           onClose={() => {
@@ -1637,24 +1900,33 @@ export default function MusafirScreen({
             setActiveBookingInquiryThreadId(null);
             setActiveBookingRequiredDocType(undefined);
           }}
-          onBooked={async (_updatedTrip, booking) => {
-            if (booking.syncState === 'synced') {
-              notifyStatus(
-                `حُفظ الحجز ${booking.referenceCode} محلياً وأُرسل سحابياً إلى المكتب بنجاح.`,
-                'info',
-              );
-            } else if (booking.syncState === 'conflict') {
-              notifyStatus(
-                `حُفظ الحجز ${booking.referenceCode} محلياً فقط مع تعارض في الإرسال للمكتب: ${booking.lastSyncError || 'راجع حالة المزامنة.'}`,
-                'error',
-              );
-            } else {
-              notifyStatus(
-                `حُفظ الحجز ${booking.referenceCode} محلياً (IndexedDB) وبانتظار وصوله للمكتب: ${booking.lastSyncError || 'في طابور Outbox.'}`,
-                'warning',
-              );
-            }
+          onBooked={async (updatedTrip, booking) => {
+            setTrips((prev) => prev.map((t) => (t.id === updatedTrip.id ? updatedTrip : t)));
+            setBookings((prev) =>
+              [booking, ...prev.filter((b) => b.id !== booking.id)].sort((a, b) =>
+                b.createdAt.localeCompare(a.createdAt),
+              ),
+            );
+            notifyStatus(
+              booking.syncState === 'pending_sync'
+                ? `تم حفظ طلبك محلياً (${booking.referenceCode}) بانتظار الإرسال التلقائي للمكتب.`
+                : `تم إرسال حجزك (${booking.referenceCode}) بنجاح إلى المكتب.`,
+              booking.syncState === 'pending_sync' ? 'warning' : 'info',
+            );
             await refreshAll();
+          }}
+          onCloudFailure={(failure) => {
+            if (isSystemOwner) {
+              setBookingsSyncDiag({
+                ok: false,
+                fetchedCount: 0,
+                permissionDenied: failure.code === 'PERMISSION_DENIED',
+                offline: failure.code === 'NETWORK_UNAVAILABLE',
+                errorMessage: failure.diagnosticDetail || failure.message,
+                source: 'primary_auth',
+                checkedAt: new Date().toISOString(),
+              });
+            }
           }}
           onTripRefreshed={refreshAll}
         />
@@ -1666,6 +1938,163 @@ export default function MusafirScreen({
           manifest={activeManifest}
           onClose={() => setActiveManifest(null)}
         />
+      )}
+
+      {/* Admin-only confirmation modal for deleting all existing/saved trips */}
+      {deleteAllTripsModalOpen && isSystemOwner && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-all-trips-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4"
+        >
+          <div
+            dir="rtl"
+            className="w-full max-w-md rounded-2xl border border-rose-200 dark:border-rose-900 bg-white dark:bg-slate-900 p-5 shadow-xl space-y-4"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5 text-rose-700 dark:text-rose-400">
+                <div className="w-10 h-10 rounded-xl bg-rose-100 dark:bg-rose-950/60 flex items-center justify-center shrink-0">
+                  <Trash2 className="w-5 h-5" />
+                </div>
+                <div>
+                  <h2 id="delete-all-trips-title" className="font-display text-base font-extrabold text-slate-900 dark:text-white">
+                    حذف جميع الرحلات الموجودة والمحفوظة
+                  </h2>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    إجراء إداري نهائي لصاحب النظام
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={deletingAllTrips}
+                onClick={() => setDeleteAllTripsModalOpen(false)}
+                aria-label="إغلاق النافذة"
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="rounded-xl border border-amber-200 dark:border-amber-900 bg-amber-50/70 dark:bg-amber-950/30 p-3 text-xs text-amber-950 dark:text-amber-200 space-y-1.5 leading-relaxed">
+              <p className="font-bold">سيتم تنفيذ ما يلي:</p>
+              <ul className="list-disc list-inside space-y-0.5">
+                <li>حذف جميع الرحلات المحفوظة محلياً (حالياً: {trips.length} رحلة) وكشوفها.</li>
+                <li>حذف جميع الرحلات الموجودة في السحابة (Firestore: musafirTrips).</li>
+                <li>تنظيف عمليات الرحلات المعلّقة في Outbox وإخفاء الرحلات التجريبية تلقائياً.</li>
+                <li className="text-emerald-800 dark:text-emerald-300 font-semibold">
+                  لن يتم حذف قيود الدفتر المحاسبي أو سجل التدقيق التاريخي.
+                </li>
+              </ul>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={deletingAllTrips}
+                onClick={() => setDeleteAllTripsModalOpen(false)}
+                className="min-h-[42px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 text-xs font-bold cursor-pointer"
+              >
+                إلغاء
+              </button>
+              <button
+                type="button"
+                disabled={deletingAllTrips}
+                onClick={() => {
+                  void handleConfirmDeleteAllTrips();
+                }}
+                className="min-h-[42px] px-4 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:bg-slate-400 text-white text-xs font-extrabold flex items-center gap-1.5 cursor-pointer transition-colors"
+              >
+                {deletingAllTrips ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Trash2 className="w-4 h-4" />
+                )}
+                <span>{deletingAllTrips ? 'جارٍ الحذف...' : 'تأكيد حذف جميع الرحلات'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Admin-only confirmation modal for deleting a single trip */}
+      {pendingDeleteTrip && isSystemOwner && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-single-trip-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4"
+        >
+          <div
+            dir="rtl"
+            className="w-full max-w-md rounded-2xl border border-rose-200 dark:border-rose-900 bg-white dark:bg-slate-900 p-5 shadow-xl space-y-4"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5 text-rose-700 dark:text-rose-400">
+                <div className="w-10 h-10 rounded-xl bg-rose-100 dark:bg-rose-950/60 flex items-center justify-center shrink-0">
+                  <Trash2 className="w-5 h-5" />
+                </div>
+                <div>
+                  <h2 id="delete-single-trip-title" className="font-display text-base font-extrabold text-slate-900 dark:text-white">
+                    حذف الرحلة
+                  </h2>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {pendingDeleteTrip.provider.name}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={deletingSingleTrip}
+                onClick={() => setPendingDeleteTrip(null)}
+                aria-label="إغلاق النافذة"
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 p-3 text-xs text-slate-700 dark:text-slate-300 space-y-1">
+              <p className="font-bold text-slate-900 dark:text-white">
+                {getCityNameAr(pendingDeleteTrip.originCityId)} ← {getCityNameAr(pendingDeleteTrip.destinationCityId)}
+              </p>
+              <p className="font-mono-tabular text-[11px] text-slate-500 dark:text-slate-400">
+                {pendingDeleteTrip.departureDate} · {pendingDeleteTrip.departureTime}
+              </p>
+            </div>
+
+            <p className="text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
+              سيتم حذف هذه الرحلة محلياً (IndexedDB) ومن السحابة (Firestore) مع كشفها وعناصر Outbox المرتبطة بها، دون حذف قيود الدفتر المحاسبي أو سجل التدقيق.
+            </p>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={deletingSingleTrip}
+                onClick={() => setPendingDeleteTrip(null)}
+                className="min-h-[42px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 text-xs font-bold cursor-pointer"
+              >
+                إلغاء
+              </button>
+              <button
+                type="button"
+                disabled={deletingSingleTrip}
+                onClick={() => {
+                  void handleConfirmDeleteSingleTrip();
+                }}
+                className="min-h-[42px] px-4 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:bg-slate-400 text-white text-xs font-extrabold flex items-center gap-1.5 cursor-pointer transition-colors"
+              >
+                {deletingSingleTrip ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Trash2 className="w-4 h-4" />
+                )}
+                <span>{deletingSingleTrip ? 'جارٍ الحذف...' : 'تأكيد الحذف'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </section>
   );

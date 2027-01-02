@@ -1,13 +1,10 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
-  Clock,
   CloudUpload,
   Lock,
   Package,
-  RefreshCw,
-  ShieldCheck,
   User,
   Users,
   X,
@@ -16,16 +13,14 @@ import { getCityNameAr } from '../data/mockMusafirData';
 import {
   bookMusafirAtomic,
   calculateParcelPrice,
-  commitUploadedDocument,
   enqueueDocumentUpload,
-  getMusafirBookings,
-  simulateOfficeWalkInBooking,
+  recordAdminBookingFailureDiagnostic,
+  type AdminBookingFailureDiagnostic,
 } from '../storage/musafirDb';
 import { normalizeMusafirPhone } from '../storage/musafirAuth';
 import {
-  createFirestoreMusafirAdapter,
-  syncSingleBookingOutbox,
-  type SingleBookingSyncResult,
+  submitMusafirBookingDirectToCloud,
+  type DirectCloudBookingResult,
 } from '../storage/musafirSync';
 import {
   buildTravelDocumentFileKey,
@@ -47,6 +42,7 @@ import {
   type CustomerType,
   type MusafirBooking,
   type MusafirCityId,
+  type MusafirTravelDocumentMeta,
   type MusafirTrip,
   type PassengerGender,
   type RequiredDocumentType,
@@ -67,10 +63,13 @@ interface MusafirBookingModalProps {
     fullName: string;
     phone: string;
   };
+  existingBookings?: MusafirBooking[];
+  isAdmin?: boolean;
   inquiryThreadId?: string;
   requiredDocumentType?: RequiredDocumentType;
   onClose: () => void;
   onBooked: (updatedTrip: MusafirTrip, booking: MusafirBooking) => void;
+  onCloudFailure?: (failure: Extract<DirectCloudBookingResult, { ok: false }>) => void;
   onTripRefreshed: () => Promise<void>;
 }
 
@@ -81,10 +80,13 @@ function formatMoney(amount: number, currency: MusafirTrip['currency']): string 
 export function MusafirBookingModal({
   trip,
   currentUser,
+  existingBookings = [],
+  isAdmin = false,
   inquiryThreadId,
   requiredDocumentType,
   onClose,
   onBooked,
+  onCloudFailure,
   onTripRefreshed,
 }: MusafirBookingModalProps) {
   const availableSeats = useMemo(
@@ -171,33 +173,22 @@ export function MusafirBookingModal({
   const [negotiationOffer, setNegotiationOffer] = useState<string>('');
 
   const [submitting, setSubmitting] = useState(false);
-  const [simulatingWalkIn, setSimulatingWalkIn] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [infoNotice, setInfoNotice] = useState<string | null>(null);
+  const [fallbackNotice, setFallbackNotice] = useState<string | null>(null);
   const [confirmedBooking, setConfirmedBooking] = useState<MusafirBooking | null>(null);
-  const [syncResult, setSyncResult] = useState<SingleBookingSyncResult | null>(null);
-  const [retryingSync, setRetryingSync] = useState(false);
-  const [existingTripBookings, setExistingTripBookings] = useState<MusafirBooking[]>([]);
 
-  useEffect(() => {
-    let cancelled = false;
-    void getMusafirBookings().then((all) => {
-      if (!cancelled) {
-        setExistingTripBookings(
-          all.filter(
-            (b) =>
-              b.tripId === trip.id &&
-              b.kind !== 'parcel' &&
-              b.status !== 'cancelled' &&
-              b.status !== 'rejected',
-          ),
-        );
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [trip.id]);
+  const existingTripBookings = useMemo(
+    () =>
+      existingBookings.filter(
+        (b) =>
+          b.tripId === trip.id &&
+          b.kind !== 'parcel' &&
+          b.status !== 'cancelled' &&
+          b.status !== 'rejected' &&
+          b.status !== 'cancelled_payment_timeout',
+      ),
+    [existingBookings, trip.id],
+  );
 
   const duplicateActiveBooking = useMemo(() => {
     if (kind === 'parcel') return null;
@@ -210,41 +201,6 @@ export function MusafirBookingModal({
       }) ?? null
     );
   }, [kind, passengerPhone, existingTripBookings]);
-
-  const handleRetryOfficeSync = async (bookingId: string) => {
-    setRetryingSync(true);
-    try {
-      const online = typeof navigator !== 'undefined' ? navigator.onLine : true;
-      const result = await syncSingleBookingOutbox(bookingId, createFirestoreMusafirAdapter(), {
-        isOnline: online,
-      });
-      setSyncResult(result);
-      setConfirmedBooking((prev) =>
-        prev
-          ? {
-              ...prev,
-              syncState:
-                result.status === 'synced'
-                  ? 'synced'
-                  : result.status === 'conflict'
-                    ? 'conflict'
-                    : 'pending_sync',
-              lastSyncError: result.status === 'synced' ? undefined : result.message,
-            }
-          : prev,
-      );
-      await onTripRefreshed();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setSyncResult({
-        status: 'failed',
-        code: 'NETWORK_UNAVAILABLE',
-        message: `تعذّرت إعادة الإرسال: ${msg}`,
-      });
-    } finally {
-      setRetryingSync(false);
-    }
-  };
 
   const handleCustomerTypeChange = (next: CustomerType) => {
     setCustomerType(next);
@@ -301,6 +257,7 @@ export function MusafirBookingModal({
         seatCount: previewSeatCount,
         collectedBy: trip.provider.defaultCollectedBy,
         isNegotiationPending: isNegotiable,
+        settlementStatusOverride: 'unsettled',
       }),
     [
       estimatedSubtotal,
@@ -315,39 +272,14 @@ export function MusafirBookingModal({
     ],
   );
 
-  const handleSimulateWalkIn = async () => {
-    const target = selectedSeats[0] ?? availableSeats[0]?.seatNumber;
-    if (!target) {
-      setErrorMessage('لا يوجد مقعد متاح لمحاكاة حجز الشباك عليه.');
-      return;
-    }
-    setSimulatingWalkIn(true);
-    setErrorMessage(null);
-    setInfoNotice(null);
-    try {
-      const res = await simulateOfficeWalkInBooking(trip.id, target);
-      await onTripRefreshed();
-      if (res.ok) {
-        setInfoNotice(
-          `تم تسجيل حجز شباك تجريبي على المقعد (${target}) عبر المكتب. جرّب الضغط على «تأكيد الحجز» الآن للتأكد من منع الحجز المزدوج!`,
-        );
-      } else {
-        setErrorMessage(res.message);
-      }
-    } finally {
-      setSimulatingWalkIn(false);
-    }
-  };
-
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitting) return;
     setErrorMessage(null);
-    setInfoNotice(null);
     setDocUploadSummary(null);
 
     if (kind === 'seat' && selectedSeats.length === 0) {
-      setErrorMessage('يرجى اختيار مقعد واحد متاح على الأقل قبل تأكيد الحجز.');
+      setErrorMessage('يرجى اختيار مقعد واحد متاح على الأقل قبل إرسال الحجز.');
       return;
     }
 
@@ -359,7 +291,7 @@ export function MusafirBookingModal({
         !recipientPhone.trim() ||
         !parcelDesc.trim()
       ) {
-        setErrorMessage('يرجى إكمال بيانات المرسِل والمستلِم ووصف الطرد قبل التسجيل.');
+        setErrorMessage('يرجى إكمال بيانات المرسِل والمستلِم ووصف الطرد قبل الإرسال.');
         return;
       }
       if (trip.maxParcelWeightKg && Number(weightKg) > trip.maxParcelWeightKg) {
@@ -368,51 +300,83 @@ export function MusafirBookingModal({
       }
     } else {
       if (!passengerName.trim() || !passengerPhone.trim()) {
-        setErrorMessage('يرجى إدخال اسم الراكب الفعلي ورقم هاتفه قبل تأكيد الحجز.');
+        setErrorMessage('يرجى إدخال اسم الراكب الفعلي ورقم هاتفه قبل إرسال الحجز.');
         return;
       }
       if (duplicateActiveBooking) {
         setErrorMessage(
-          `DUPLICATE_PHONE_BOOKING: يوجد حجز نشط بالفعل بنفس رقم الهاتف على هذه الرحلة (مرجع الحجز السابق: ${duplicateActiveBooking.referenceCode}). لإضافة أو تعديل المقاعد يُرجى مراجعة المكتب لتحديث الحجز القائم.`,
+          `يوجد حجز نشط بالفعل بنفس رقم الهاتف على هذه الرحلة (مرجع الحجز السابق: ${duplicateActiveBooking.referenceCode}). لإضافة أو تعديل المقاعد يُرجى مراجعة المكتب.`,
         );
         return;
       }
       const missingId = requiresIdCardDoc && !idCardDoc;
       const missingPassport = requiresPassportDoc && !passportDoc;
       if (missingId && missingPassport) {
-        setErrorMessage(
-          'يشترط المزوّد إرفاق صورة الجواز وصورة البطاقة الشخصية معاً قبل تأكيد الحجز (يمكن حفظها مؤقتاً في Outbox عند انقطاع الإنترنت).',
-        );
+        setErrorMessage('يشترط المزوّد إرفاق صورة الجواز وصورة البطاقة الشخصية معاً قبل إرسال الحجز.');
         return;
       }
       if (missingPassport) {
-        setErrorMessage(
-          'يتطلب إتمام الحجز إرفاق صورة جواز السفر عبر مسار المرفقات المحمي قبل التأكيد.',
-        );
+        setErrorMessage('يتطلب إتمام الحجز إرفاق صورة جواز السفر قبل الإرسال.');
         return;
       }
       if (missingId) {
-        setErrorMessage(
-          'يشترط المزوّد إرفاق صورة البطاقة الشخصية عبر مسار المرفقات المحمي قبل التأكيد.',
-        );
+        setErrorMessage('يشترط المزوّد إرفاق صورة البطاقة الشخصية قبل إرسال الحجز.');
         return;
       }
     }
 
-    setSubmitting(true);
+    const docsToProcess: SelectedTravelDocument[] =
+      kind === 'parcel'
+        ? []
+        : [idCardDoc, passportDoc].filter((d): d is SelectedTravelDocument => Boolean(d));
     const resolvedOwnerUid = (trip.providerOwnerUid || trip.provider.ownerUid || '').trim();
+    const uploadedDocs: Partial<Record<TravelDocumentType, MusafirTravelDocumentMeta>> = {};
 
-    try {
+    const saveBookingLocallyToOutbox = async (params: {
+      passengerBanner: string;
+      diagnosticCode: string;
+      rawError: string;
+      diagnosticEntry?: AdminBookingFailureDiagnostic;
+    }): Promise<boolean> => {
+      const localDocs: Partial<Record<TravelDocumentType, MusafirTravelDocumentMeta>> = {
+        ...uploadedDocs,
+      };
+      const pendingUploadQueue: Array<{
+        doc: SelectedTravelDocument;
+        fileKey: string;
+      }> = [];
+
+      for (const doc of docsToProcess) {
+        if (localDocs[doc.type]) continue;
+        const fileKey = buildTravelDocumentFileKey({
+          ownerUid: resolvedOwnerUid || currentUser.uid,
+          bookingId: `${trip.id.slice(-8)}_${Date.now().toString(36)}`,
+          type: doc.type,
+          mimeType: doc.mimeType,
+        });
+        localDocs[doc.type] = {
+          type: doc.type,
+          fileKey,
+          mimeType: doc.mimeType,
+          status: 'pending_upload',
+          sizeBytes: doc.sizeBytes,
+          width: doc.width,
+          height: doc.height,
+          storageProvider: 'local_outbox',
+          providerOwnerUid: resolvedOwnerUid,
+          uploaderUid: currentUser.uid,
+          lastError: params.passengerBanner,
+        };
+        pendingUploadQueue.push({ doc, fileKey });
+      }
+
       const parsedOffer = Number(negotiationOffer);
-      const providedDocumentTypes: TravelDocumentType[] = [];
-      if (idCardDoc) providedDocumentTypes.push('id_card');
-      if (passportDoc) providedDocumentTypes.push('passport');
-
-      const res = await bookMusafirAtomic({
+      const localRes = await bookMusafirAtomic({
         tripId: trip.id,
+        tripSnapshot: trip,
         kind,
-        customerType,
-        channel: customerType === 'walk_in' ? 'office_walk_in' : 'app',
+        customerType: customerType === 'walk_in' ? 'guest_visitor' : customerType,
+        channel: 'app',
         bookedByUserId: currentUser.uid,
         bookedByLabel: currentUser.fullName || 'مستخدم التطبيق',
         seatNumbers: kind === 'seat' ? selectedSeats : [],
@@ -445,167 +409,213 @@ export function MusafirBookingModal({
         offeredNegotiationAmount: isNegotiable && parsedOffer > 0 ? parsedOffer : undefined,
         inquiryThreadId: inquiryThreadId?.trim() || undefined,
         requiredDocumentType: effectiveRequiredDocumentType,
-        providedDocumentTypes,
-        tripSnapshot: trip,
+        travelDocuments: Object.keys(localDocs).length > 0 ? localDocs : undefined,
+      });
+
+      if (!localRes.ok) {
+        setErrorMessage(localRes.message);
+        return false;
+      }
+
+      for (const item of pendingUploadQueue) {
+        await enqueueDocumentUpload({
+          bookingId: localRes.booking.id,
+          tripId: trip.id,
+          type: item.doc.type,
+          fileKey: item.fileKey,
+          blob: item.doc.blob,
+          mimeType: item.doc.mimeType,
+          width: item.doc.width,
+          height: item.doc.height,
+          providerOwnerUid: resolvedOwnerUid,
+          uploaderUid: currentUser.uid,
+          uploaderLabel: currentUser.fullName || 'مستخدم التطبيق',
+          reason: params.rawError,
+        }).catch(() => {});
+      }
+
+      if (pendingUploadQueue.length > 0) {
+        setDocUploadSummary(
+          `تم تأمين ${pendingUploadQueue.length} وثيقة محلياً للرفع التلقائي مع الحجز.`,
+        );
+      }
+
+      const diagRecord: AdminBookingFailureDiagnostic = params.diagnosticEntry
+        ? {
+            ...params.diagnosticEntry,
+            bookingId: localRes.booking.id,
+            referenceCode: localRes.booking.referenceCode,
+            fallbackSavedToOutbox: true,
+          }
+        : {
+            id: `diag_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            timestamp: new Date().toISOString(),
+            tripId: trip.id,
+            bookingId: localRes.booking.id,
+            referenceCode: localRes.booking.referenceCode,
+            routeSummary: `${getCityNameAr(trip.originCityId)} ← ${getCityNameAr(trip.destinationCityId)}`,
+            departureDate: trip.departureDate,
+            departureTime: trip.departureTime,
+            providerId: trip.providerId || '',
+            providerName: trip.provider?.name || '',
+            providerOwnerUid: resolvedOwnerUid,
+            channel: 'app',
+            authUid: currentUser.uid || null,
+            authIsAnonymous: false,
+            code: params.diagnosticCode,
+            rawError: params.rawError,
+            reasons: [params.rawError],
+            fallbackSavedToOutbox: true,
+          };
+
+      await recordAdminBookingFailureDiagnostic(diagRecord).catch(() => {});
+
+      setFallbackNotice(params.passengerBanner);
+      setConfirmedBooking(localRes.booking);
+      onBooked(localRes.updatedTrip, localRes.booking);
+      return true;
+    };
+
+    setSubmitting(true);
+    try {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        await saveBookingLocallyToOutbox({
+          passengerBanner:
+            'لا يتوفر اتصال بالإنترنت حالياً، لذلك تم حفظ طلبك محلياً في قائمة الانتظار بأمان ليُرسل إلى المكتب تلقائياً فور عودة الشبكة.',
+          diagnosticCode: 'OFFLINE_FALLBACK',
+          rawError: 'Device offline during booking submission (saved to IndexedDB Outbox)',
+        });
+        return;
+      }
+
+      let uploadedCount = 0;
+
+      for (const doc of docsToProcess) {
+        try {
+          const uploaded = await uploadTravelDocumentToPrivateStorage({
+            blob: doc.blob,
+            mimeType: doc.mimeType,
+            ownerUid: currentUser.uid,
+          });
+          uploadedDocs[doc.type] = {
+            type: doc.type,
+            fileKey: uploaded.key,
+            mimeType: uploaded.mimeType,
+            status: 'uploaded',
+            uploadedAt: new Date().toISOString(),
+            sizeBytes: uploaded.sizeBytes,
+            width: doc.width,
+            height: doc.height,
+            storageProvider: uploaded.storageProvider,
+            providerOwnerUid: resolvedOwnerUid,
+            uploaderUid: currentUser.uid,
+          };
+          uploadedCount += 1;
+        } catch (err) {
+          const isRequired =
+            (doc.type === 'id_card' && requiresIdCardDoc) ||
+            (doc.type === 'passport' && requiresPassportDoc);
+          if (isRequired) {
+            await saveBookingLocallyToOutbox({
+              passengerBanner:
+                'تعذّر رفع الوثيقة المطلوبة إلى الخادم حالياً، فتم حفظ حجزك ووثيقتك محلياً في قائمة الانتظار ليُرسلا معاً فور توفر الخدمة.',
+              diagnosticCode: 'DOC_UPLOAD_FALLBACK',
+              rawError: err instanceof Error ? err.message : String(err),
+            });
+            return;
+          }
+          if (isAdmin && err instanceof Error) {
+            setDocUploadSummary(`تعذّر رفع مرفق اختياري: ${err.message}`);
+          }
+        }
+      }
+
+      if (uploadedCount > 0) {
+        setDocUploadSummary(`رُفعت ${uploadedCount} وثيقة بنجاح.`);
+      }
+
+      const parsedOffer = Number(negotiationOffer);
+      const res = await submitMusafirBookingDirectToCloud({
+        trip,
+        kind,
+        customerType: customerType === 'walk_in' ? 'guest_visitor' : customerType,
+        channel: 'app',
+        bookedByUserId: currentUser.uid,
+        bookedByLabel: currentUser.fullName || 'مستخدم التطبيق',
+        seatNumbers: kind === 'seat' ? selectedSeats : [],
+        passenger:
+          kind === 'parcel'
+            ? undefined
+            : {
+                fullName: passengerName.trim(),
+                phone: passengerPhone.trim(),
+                idOrPassportNumber: idOrPassportNumber.trim() || undefined,
+                gender,
+                boardingCityId,
+                dropoffCityId,
+              },
+        shipment:
+          kind === 'parcel'
+            ? {
+                senderName: senderName.trim(),
+                senderPhone: senderPhone.trim(),
+                recipientName: recipientName.trim(),
+                recipientPhone: recipientPhone.trim(),
+                weightKg: Math.max(0.5, Number(weightKg) || 1),
+                description: parcelDesc.trim(),
+                codAmount: Math.max(0, Number(codAmount) || 0),
+                currency: trip.currency,
+                boardingCityId,
+                dropoffCityId,
+              }
+            : undefined,
+        offeredNegotiationAmount: isNegotiable && parsedOffer > 0 ? parsedOffer : undefined,
+        inquiryThreadId: inquiryThreadId?.trim() || undefined,
+        requiredDocumentType: effectiveRequiredDocumentType,
+        documents: Object.keys(uploadedDocs).length > 0 ? uploadedDocs : undefined,
       });
 
       if (!res.ok) {
-        setErrorMessage(res.message);
-        if (res.code === 'SEAT_CONFLICT' || res.code === 'VERSION_CONFLICT') {
+        onCloudFailure?.(res);
+        const canFallbackToOutbox =
+          res.code === 'NETWORK_UNAVAILABLE' ||
+          res.code === 'AUTH_REQUIRED' ||
+          res.code === 'PERMISSION_DENIED';
+
+        if (canFallbackToOutbox) {
+          await saveBookingLocallyToOutbox({
+            passengerBanner:
+              'تعذّر إرسال الحجز إلى المكتب حالياً، وتم حفظ طلبك محلياً في قائمة الانتظار بأمان لإعادة إرساله تلقائياً دون فقدان بياناتك.',
+            diagnosticCode: res.code,
+            rawError: res.diagnosticDetail || res.message,
+            diagnosticEntry: res.diagnosticEntry,
+          });
+          return;
+        }
+
+        setErrorMessage(
+          isAdmin && res.diagnosticDetail
+            ? `${res.message} (${res.diagnosticDetail})`
+            : res.message,
+        );
+        if (res.code === 'CAPACITY_CONFLICT' || res.code === 'TRIP_NOT_PUBLISHED') {
           await onTripRefreshed();
         }
         return;
       }
 
-      // Handle compressed travel documents without storing base64 in bookings
-      const docsToProcess: SelectedTravelDocument[] =
-        kind === 'parcel'
-          ? []
-          : [idCardDoc, passportDoc].filter((d): d is SelectedTravelDocument => Boolean(d));
-
-      let uploadedCount = 0;
-      let queuedCount = 0;
-      let finalBooking = res.booking;
-
-      for (const doc of docsToProcess) {
-        const tempKey = buildTravelDocumentFileKey({
-          ownerUid: currentUser.uid,
-          bookingId: res.booking.id,
-          type: doc.type,
-          mimeType: doc.mimeType,
-        });
-
-        let handledCloud = false;
-        if (typeof navigator === 'undefined' || navigator.onLine) {
-          try {
-            const uploaded = await uploadTravelDocumentToPrivateStorage({
-              blob: doc.blob,
-              mimeType: doc.mimeType,
-              ownerUid: currentUser.uid,
-            });
-            const meta = await commitUploadedDocument({
-              bookingId: res.booking.id,
-              tripId: trip.id,
-              type: doc.type,
-              previousFileKey: tempKey,
-              uploadedKey: uploaded.key,
-              mimeType: uploaded.mimeType,
-              sizeBytes: uploaded.sizeBytes,
-              width: doc.width,
-              height: doc.height,
-              storageProvider: uploaded.storageProvider,
-              providerOwnerUid: resolvedOwnerUid,
-              uploaderUid: currentUser.uid,
-              uploaderLabel: currentUser.fullName || 'مسافر التطبيق',
-            });
-            finalBooking = {
-              ...finalBooking,
-              documents: { ...(finalBooking.documents ?? {}), [doc.type]: meta },
-            };
-            uploadedCount += 1;
-            handledCloud = true;
-          } catch (err) {
-            const code = err instanceof Error ? err.message : '';
-            const queuedMeta = await enqueueDocumentUpload({
-              bookingId: res.booking.id,
-              tripId: trip.id,
-              type: doc.type,
-              fileKey: tempKey,
-              blob: doc.blob,
-              mimeType: doc.mimeType,
-              width: doc.width,
-              height: doc.height,
-              providerOwnerUid: resolvedOwnerUid,
-              uploaderUid: currentUser.uid,
-              uploaderLabel: currentUser.fullName || 'مسافر التطبيق',
-              reason:
-                code === 'STORAGE_UNAVAILABLE'
-                  ? 'التخزين الخاص غير مفعّل بعد — محفوظة مؤقتاً في Outbox.'
-                  : code === 'AUTH_REQUIRED'
-                    ? 'يلزم تسجيل الدخول للرفع السحابي — محفوظة مؤقتاً في Outbox.'
-                    : 'تعذّر الاتصال مؤقتاً — ستُرفع تلقائياً من Outbox.',
-            });
-            finalBooking = {
-              ...finalBooking,
-              documents: { ...(finalBooking.documents ?? {}), [doc.type]: queuedMeta },
-            };
-            queuedCount += 1;
-            handledCloud = true;
-          }
-        }
-
-        if (!handledCloud) {
-          const queuedMeta = await enqueueDocumentUpload({
-            bookingId: res.booking.id,
-            tripId: trip.id,
-            type: doc.type,
-            fileKey: tempKey,
-            blob: doc.blob,
-            mimeType: doc.mimeType,
-            width: doc.width,
-            height: doc.height,
-            providerOwnerUid: resolvedOwnerUid,
-            uploaderUid: currentUser.uid,
-            uploaderLabel: currentUser.fullName || 'مسافر التطبيق',
-            reason: 'وضع أوفلاين — محفوظة مؤقتاً في Outbox للرفع عند عودة الاتصال.',
-          });
-          finalBooking = {
-            ...finalBooking,
-            documents: { ...(finalBooking.documents ?? {}), [doc.type]: queuedMeta },
-          };
-          queuedCount += 1;
-        }
-      }
-
-      if (uploadedCount > 0 || queuedCount > 0) {
-        const parts: string[] = [];
-        if (uploadedCount > 0) parts.push(`رُفعت ${uploadedCount} وثيقة إلى التخزين الخاص`);
-        if (queuedCount > 0) parts.push(`حُفظت ${queuedCount} وثيقة مؤقتاً في Outbox للرفع التلقائي`);
-        setDocUploadSummary(parts.join(' · '));
-      }
-
-      // Immediately attempt cloud Outbox sync for this new booking (never swallow errors silently)
-      let immediateSync: SingleBookingSyncResult;
-      try {
-        const online = typeof navigator !== 'undefined' ? navigator.onLine : true;
-        immediateSync = await syncSingleBookingOutbox(
-          finalBooking.id,
-          createFirestoreMusafirAdapter(),
-          { isOnline: online },
-        );
-      } catch (syncErr) {
-        const raw = syncErr instanceof Error ? syncErr.message : String(syncErr);
-        immediateSync = {
-          status: 'failed',
-          code: 'NETWORK_UNAVAILABLE',
-          message: `تعذّرت المزامنة الفورية مع المكتب: ${raw}`,
-          tripId: finalBooking.tripId,
-          providerId: finalBooking.providerId,
-          providerOwnerUid: finalBooking.providerOwnerUid,
-        };
-      }
-
-      const syncedBooking: MusafirBooking = {
-        ...finalBooking,
-        syncState:
-          immediateSync.status === 'synced'
-            ? 'synced'
-            : immediateSync.status === 'conflict' || immediateSync.code === 'OWNER_UID_MISMATCH'
-              ? 'conflict'
-              : 'pending_sync',
-        lastSyncError: immediateSync.status === 'synced' ? undefined : immediateSync.message,
-      };
-
-      setSyncResult(immediateSync);
-      setConfirmedBooking(syncedBooking);
-      onBooked(res.updatedTrip, syncedBooking);
+      setFallbackNotice(null);
+      setConfirmedBooking(res.booking);
+      onBooked(res.updatedTrip, res.booking);
       await onTripRefreshed();
     } catch (err) {
-      const msg =
-        err instanceof Error && err.message
-          ? `تعذّر إتمام الحجز: ${err.message}`
-          : 'حدث خطأ غير متوقع أثناء إتمام الحجز. يرجى المحاولة مجدداً.';
-      setErrorMessage(msg);
+      const raw = err instanceof Error ? err.message : String(err);
+      await saveBookingLocallyToOutbox({
+        passengerBanner:
+          'حدث تعذّر مؤقت في الإرسال الفوري للمكتب، وتم حفظ طلبك محلياً في قائمة الانتظار بأمان لإعادة إرساله تلقائياً.',
+        diagnosticCode: 'UNEXPECTED_CLOUD_ERROR',
+        rawError: raw,
+      });
     } finally {
       setSubmitting(false);
     }
@@ -625,11 +635,9 @@ export function MusafirBookingModal({
           <div className="min-w-0">
             <h2 className="font-display text-base sm:text-lg font-extrabold text-slate-900 dark:text-white truncate">
               {confirmedBooking
-                ? syncResult?.status === 'synced'
-                  ? 'تم حفظ الحجز وإرساله للمكتب بنجاح'
-                  : syncResult?.status === 'pending'
-                    ? 'تم حفظ الحجز محلياً — بانتظار المزامنة للمكتب'
-                    : 'تم حفظ الحجز محلياً — تعذّر الإرسال للمكتب'
+                ? confirmedBooking.syncState === 'pending_sync'
+                  ? 'تم حفظ الطلب محلياً بانتظار الإرسال للمكتب'
+                  : 'تم إرسال الحجز بنجاح إلى المكتب'
                 : 'إتمام الحجز — مسافر'}
             </h2>
             <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5 truncate">
@@ -652,64 +660,56 @@ export function MusafirBookingModal({
 
         {confirmedBooking ? (
           <div className="p-5 sm:p-6 space-y-4">
-            {/* 1) Local Save Status */}
-            <div className="flex items-start gap-3 rounded-xl border border-emerald-200 dark:border-emerald-900 bg-emerald-50/70 dark:bg-emerald-950/30 p-3.5">
-              <CheckCircle2 className="w-5 h-5 text-emerald-700 dark:text-emerald-400 shrink-0 mt-0.5" />
-              <div className="space-y-1 text-xs sm:text-sm min-w-0">
-                <p className="font-extrabold text-slate-900 dark:text-white">
-                  1. محفوظ محلياً (IndexedDB) — رقم المرجع:{' '}
-                  <span className="font-mono-tabular text-emerald-800 dark:text-emerald-300">
-                    {confirmedBooking.referenceCode}
+            <div
+              className={`flex items-start gap-3 rounded-xl border p-3.5 ${
+                confirmedBooking.syncState === 'pending_sync'
+                  ? 'border-amber-200 dark:border-amber-900 bg-amber-50/80 dark:bg-amber-950/30'
+                  : 'border-emerald-200 dark:border-emerald-900 bg-emerald-50/70 dark:bg-emerald-950/30'
+              }`}
+            >
+              <CheckCircle2
+                className={`w-5 h-5 shrink-0 mt-0.5 ${
+                  confirmedBooking.syncState === 'pending_sync'
+                    ? 'text-amber-700 dark:text-amber-400'
+                    : 'text-emerald-700 dark:text-emerald-400'
+                }`}
+              />
+              <div className="space-y-1 text-xs sm:text-sm min-w-0 flex-1">
+                <p className="font-extrabold text-slate-900 dark:text-white flex items-center gap-1.5">
+                  <CloudUpload
+                    className={`w-4 h-4 shrink-0 ${
+                      confirmedBooking.syncState === 'pending_sync'
+                        ? 'text-amber-700 dark:text-amber-400'
+                        : 'text-emerald-700 dark:text-emerald-400'
+                    }`}
+                  />
+                  <span>
+                    {confirmedBooking.syncState === 'pending_sync'
+                      ? 'تم حفظ طلبك محلياً في قائمة الانتظار — رقم المرجع: '
+                      : 'تم إرسال حجزك بنجاح إلى المكتب — رقم المرجع: '}
+                    <span
+                      className={`font-mono-tabular ${
+                        confirmedBooking.syncState === 'pending_sync'
+                          ? 'text-amber-800 dark:text-amber-300'
+                          : 'text-emerald-800 dark:text-emerald-300'
+                      }`}
+                    >
+                      {confirmedBooking.referenceCode}
+                    </span>
                   </span>
                 </p>
                 <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
-                  تم تحديث المقعد والكشف محلياً على هذا الجهاز وحمايته من الحجز المزدوج.
+                  {confirmedBooking.syncState === 'pending_sync'
+                    ? fallbackNotice ||
+                      `تم تأمين حجزك محلياً على جهازك، وسيُرسل إلى «${trip.provider.name}» تلقائياً فور توفر الاتصال بالخادم.`
+                    : `ظهر الطلب الآن مباشرة لدى «${trip.provider.name}» وتم حجز المقعد على الخادم.`}
                 </p>
-              </div>
-            </div>
-
-            {/* 2) Cloud / Office Delivery Status (Strictly Separate) */}
-            <div
-              className={`rounded-xl border p-3.5 space-y-2.5 ${
-                syncResult?.status === 'synced'
-                  ? 'border-emerald-200 dark:border-emerald-900 bg-emerald-50/50 dark:bg-emerald-950/20'
-                  : syncResult?.status === 'pending'
-                    ? 'border-amber-300 dark:border-amber-800 bg-amber-50/85 dark:bg-amber-950/35'
-                    : 'border-rose-300 dark:border-rose-800 bg-rose-50/85 dark:bg-rose-950/35'
-              }`}
-            >
-              <div className="flex items-start gap-3">
-                {syncResult?.status === 'synced' ? (
-                  <CloudUpload className="w-5 h-5 text-emerald-700 dark:text-emerald-400 shrink-0 mt-0.5" />
-                ) : syncResult?.status === 'pending' ? (
-                  <Clock className="w-5 h-5 text-amber-700 dark:text-amber-300 shrink-0 mt-0.5" />
-                ) : (
-                  <AlertCircle className="w-5 h-5 text-rose-700 dark:text-rose-400 shrink-0 mt-0.5" />
-                )}
-                <div className="space-y-1 text-xs min-w-0 flex-1">
-                  <p className="text-slate-800 dark:text-slate-200 leading-relaxed">
-                    {syncResult?.status === 'synced'
-                      ? 'تم إرسال حجزك بنجاح إلى المكتب.'
-                      : 'تم حفظ حجزك محلياً، وجارٍ متابعة الإرسال مع المكتب.'}
+                {isAdmin && confirmedBooking.syncState === 'pending_sync' && (
+                  <p className="text-[11px] font-bold text-teal-800 dark:text-teal-300">
+                    ملاحظة للإدارة: تم تسجيل السبب التقني الكامل لرفض الخادم داخل لوحة المراقبة والتشخيص.
                   </p>
-                </div>
+                )}
               </div>
-
-              {syncResult?.status !== 'synced' && (
-                <button
-                  type="button"
-                  disabled={retryingSync}
-                  onClick={() => {
-                    void handleRetryOfficeSync(confirmedBooking.id);
-                  }}
-                  className="w-full min-h-[42px] rounded-xl border border-slate-900/15 dark:border-white/15 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-900 dark:text-white text-xs font-extrabold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
-                >
-                  <RefreshCw className={`w-4 h-4 ${retryingSync ? 'animate-spin' : ''}`} />
-                  <span>
-                    {retryingSync ? 'جارٍ إعادة الإرسال...' : 'إعادة المحاولة'}
-                  </span>
-                </button>
-              )}
             </div>
 
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800 text-xs">
@@ -751,9 +751,10 @@ export function MusafirBookingModal({
                 </span>
               </div>
               <div className="flex items-center justify-between px-4 py-2.5">
-                <span className="text-slate-500 dark:text-slate-400">جهة التحصيل</span>
+                <span className="text-slate-500 dark:text-slate-400">جهة التحصيل والتسوية</span>
                 <span className="font-semibold text-slate-800 dark:text-slate-200">
-                  {COLLECTED_BY_LABELS[confirmedBooking.financials.collectedBy]}
+                  {COLLECTED_BY_LABELS[confirmedBooking.financials.collectedBy]} ·{' '}
+                  {SETTLEMENT_STATUS_LABELS[confirmedBooking.financials.settlementStatus]}
                 </span>
               </div>
               {docUploadSummary && (
@@ -847,12 +848,6 @@ export function MusafirBookingModal({
                 <span>{errorMessage}</span>
               </div>
             )}
-            {infoNotice && (
-              <div className="flex items-start gap-2.5 rounded-xl border border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/40 px-3.5 py-3 text-xs text-amber-900 dark:text-amber-200">
-                <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5" />
-                <span>{infoNotice}</span>
-              </div>
-            )}
 
             {/* Seat Selection Grid */}
             {kind === 'seat' && (
@@ -861,14 +856,6 @@ export function MusafirBookingModal({
                   <span className="text-xs font-bold text-slate-900 dark:text-white">
                     اختر المقاعد (المحدد: {selectedSeats.length > 0 ? selectedSeats.join(', ') : 'لا شيء'})
                   </span>
-                  <button
-                    type="button"
-                    onClick={handleSimulateWalkIn}
-                    disabled={simulatingWalkIn || availableSeats.length === 0}
-                    className="text-xs font-semibold text-teal-700 dark:text-teal-400 hover:underline disabled:opacity-50 cursor-pointer"
-                  >
-                    {simulatingWalkIn ? 'جارٍ المحاكاة...' : 'محاكاة حجز شباك لاختبار التعارض'}
-                  </button>
                 </div>
 
                 <div className="grid grid-cols-4 sm:grid-cols-6 gap-2">
@@ -949,11 +936,13 @@ export function MusafirBookingModal({
                 onChange={(e) => handleCustomerTypeChange(e.target.value as CustomerType)}
                 className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 text-sm text-slate-900 dark:text-white"
               >
-                {(Object.keys(CUSTOMER_TYPE_LABELS) as CustomerType[]).map((ct) => (
-                  <option key={ct} value={ct}>
-                    {CUSTOMER_TYPE_LABELS[ct]}
-                  </option>
-                ))}
+                {(Object.keys(CUSTOMER_TYPE_LABELS) as CustomerType[])
+                  .filter((ct) => ct !== 'walk_in')
+                  .map((ct) => (
+                    <option key={ct} value={ct}>
+                      {CUSTOMER_TYPE_LABELS[ct]}
+                    </option>
+                  ))}
               </select>
 
               {kind !== 'parcel' ? (
@@ -1232,13 +1221,16 @@ export function MusafirBookingModal({
               <div className="flex flex-wrap items-center justify-between gap-2 text-slate-500 dark:text-slate-400">
                 <span>
                   التحصيل: {COLLECTED_BY_LABELS[previewFinancials.collectedBy]} ·{' '}
-                  {SETTLEMENT_STATUS_LABELS[previewFinancials.settlementStatus]}
+                  {SETTLEMENT_STATUS_LABELS.unsettled}
                 </span>
                 <span className="font-mono-tabular">
                   عمولة المنصة ({commissionRuleLabel}):{' '}
                   {formatMoney(previewFinancials.commissionAmount, previewFinancials.currency)}
                 </span>
               </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                تبدأ جميع الحجوزات الجديدة بحالة مبدئية غير مسوّاة حتى تأكيد الدفع.
+              </p>
               {commissionSpec.hasCurrencyMismatch && (
                 <p className="text-[11px] font-semibold text-amber-800 dark:text-amber-300">
                   تنبيه: عملة العمولة الثابتة ({commissionSpec.currency}) تختلف عن عملة الرحلة ({trip.currency}) — تم تطبيق النسبة الآمنة لمنع خلط العملات.
@@ -1263,12 +1255,12 @@ export function MusafirBookingModal({
                 className="flex-1 min-h-[46px] rounded-xl bg-teal-700 hover:bg-teal-800 dark:bg-teal-600 dark:hover:bg-teal-500 text-white text-sm font-bold transition-colors cursor-pointer disabled:opacity-60"
               >
                 {submitting
-                  ? 'جارٍ الحفظ الذري...'
+                  ? 'جارٍ الإرسال إلى المكتب...'
                   : kind === 'parcel'
-                    ? 'تسجيل شحن الطرد محلياً'
+                    ? 'إرسال طلب شحن الطرد للمكتب'
                     : isNegotiable
-                      ? 'إرسال طلب تفاوض وتعليق المقعد'
-                      : 'تأكيد الحجز الآن'}
+                      ? 'إرسال طلب التفاوض للمكتب'
+                      : 'تأكيد وإرسال الحجز للمكتب'}
               </button>
               <button
                 type="button"

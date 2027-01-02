@@ -13,6 +13,7 @@ import {
   type MusafirSyncSummary,
   type MusafirProvider,
 } from '../types/musafir';
+import type { MusafirActor } from '../storage/musafirDb';
 import { MusafirTestingAndMonitoringView } from './MusafirTestingAndMonitoringView';
 
 interface MusafirAuditPanelProps {
@@ -23,6 +24,8 @@ interface MusafirAuditPanelProps {
   lastSyncSummary: MusafirSyncSummary | null;
   onSyncNow: () => void;
   providers?: MusafirProvider[];
+  adminActor?: MusafirActor;
+  onRecordsCleaned?: () => void | Promise<void>;
 }
 
 export function MusafirAuditPanel({
@@ -33,6 +36,8 @@ export function MusafirAuditPanel({
   lastSyncSummary,
   onSyncNow,
   providers = [],
+  adminActor,
+  onRecordsCleaned,
 }: MusafirAuditPanelProps) {
   const pendingCount = outboxItems.filter(
     (i) => i.status === 'pending' || i.status === 'failed',
@@ -47,6 +52,8 @@ export function MusafirAuditPanel({
         providers={providers}
         onSyncNow={onSyncNow}
         syncing={syncing}
+        adminActor={adminActor}
+        onRecordsCleaned={onRecordsCleaned}
       />
 
       {/* Outbox Header & Manual Sync Trigger */}

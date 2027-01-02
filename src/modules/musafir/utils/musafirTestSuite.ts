@@ -70,6 +70,23 @@ export function runMusafirTestSuite(): MusafirTestResult[] {
       passed: finMismatch.commissionAmount !== 50, // falls back safely without mixing
       message: `تم رصد خلط العملات بنجاح ومنع حساب مبلغ ثابت بعملة مغايرة`,
     });
+
+    const finPlatformNew = calculateMusafirFinancials({
+      subtotalAmount: 25000,
+      currency: 'YER',
+      commissionRate: 0.08,
+      commissionMode: 'percentage',
+      commissionValue: 8,
+      seatCount: 1,
+      collectedBy: 'platform',
+      isNegotiationPending: false,
+    });
+    results.push({
+      name: 'الحالة المبدئية للتسوية عند التحصيل عبر المنصة (unsettled قبل الدفع)',
+      category: 'commission',
+      passed: finPlatformNew.settlementStatus === 'unsettled' && finPlatformNew.commissionAmount === 2000,
+      message: `الحالة المبدئية: ${finPlatformNew.settlementStatus} (المتوقع unsettled) · العمولة: ${finPlatformNew.commissionAmount}`,
+    });
   } catch (err: any) {
     results.push({
       name: 'فحص حساب العمولة',

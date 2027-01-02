@@ -10,6 +10,7 @@ import {
   Package,
   ShieldAlert,
   Star,
+  Trash2,
 } from 'lucide-react';
 import { getCityNameAr } from '../data/mockMusafirData';
 import {
@@ -27,6 +28,7 @@ interface MusafirTripCardProps {
   onBook: (trip: MusafirTrip) => void;
   onOpenManifest: (trip: MusafirTrip) => void;
   onInquire?: (trip: MusafirTrip) => void;
+  onDeleteTrip?: (trip: MusafirTrip) => void;
 }
 
 function formatMoney(amount: number, currency: MusafirTrip['currency']): string {
@@ -61,7 +63,13 @@ function renderVerificationMeta(status: VerificationStatus) {
   );
 }
 
-export function MusafirTripCard({ trip, onBook, onOpenManifest, onInquire }: MusafirTripCardProps) {
+export function MusafirTripCard({
+  trip,
+  onBook,
+  onOpenManifest,
+  onInquire,
+  onDeleteTrip,
+}: MusafirTripCardProps) {
   const availableSeats = trip.seats.filter((s) => s.status === 'available').length;
   const isFullCharterLocked = Boolean(trip.fullCharterBookingId);
   const canStillBookSomething = availableSeats > 0 || trip.supportsParcels;
@@ -218,6 +226,18 @@ export function MusafirTripCard({ trip, onBook, onOpenManifest, onInquire }: Mus
           <ClipboardList className="w-4 h-4 shrink-0" />
           <span>الكشف</span>
         </button>
+
+        {onDeleteTrip && (
+          <button
+            type="button"
+            onClick={() => onDeleteTrip(trip)}
+            aria-label="حذف هذه الرحلة"
+            title="حذف هذه الرحلة (للأدمن)"
+            className="min-h-[44px] min-w-[44px] px-2.5 rounded-xl border border-rose-200 dark:border-rose-900 bg-rose-50/70 dark:bg-rose-950/35 hover:bg-rose-100 dark:hover:bg-rose-900/50 text-rose-700 dark:text-rose-300 flex items-center justify-center shrink-0 transition-colors cursor-pointer"
+          >
+            <Trash2 className="w-4 h-4" />
+          </button>
+        )}
       </div>
     </article>
   );

@@ -60,6 +60,8 @@ service cloud.firestore {
 
     function isBootstrapSuperAdmin() {
       return isSignedIn()
+        && 'email' in request.auth.token
+        && 'email_verified' in request.auth.token
         && request.auth.token.email == 'eng.shayea@gmail.com'
         && request.auth.token.email_verified == true;
     }
@@ -68,6 +70,8 @@ service cloud.firestore {
       return isBootstrapSuperAdmin() || (
         isVerifiedUser()
         && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && 'role' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data
+        && 'status' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data
         && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'super_admin'
         && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'active'
       );
@@ -76,11 +80,13 @@ service cloud.firestore {
     function isActiveModerator() {
       return isVerifiedUser()
         && exists(/databases/$(database)/documents/moderators/$(request.auth.uid))
+        && 'status' in get(/databases/$(database)/documents/moderators/$(request.auth.uid)).data
         && get(/databases/$(database)/documents/moderators/$(request.auth.uid)).data.status == 'active';
     }
 
     function hasModPermission(perm) {
       return isActiveModerator()
+        && 'permissions' in get(/databases/$(database)/documents/moderators/$(request.auth.uid)).data
         && perm in get(/databases/$(database)/documents/moderators/$(request.auth.uid)).data.permissions;
     }
 
@@ -2954,17 +2960,47 @@ service cloud.firestore {
         && tripData.ownerUid == request.auth.uid;
     }
 
+    function musafirTripDocMatchesOwner(tripData, expectedOwnerUid) {
+      return ('ownerUid' in tripData && tripData.ownerUid == expectedOwnerUid)
+        || ('providerOwnerUid' in tripData && tripData.providerOwnerUid == expectedOwnerUid);
+    }
+
+    function musafirTripDocMatchesBooking(tripData, bookingData) {
+      return musafirTripDocMatchesOwner(tripData, bookingData.providerOwnerUid)
+        && (
+          !('providerId' in bookingData)
+          || bookingData.providerId == null
+          || bookingData.providerId == ''
+          || !('providerId' in tripData)
+          || tripData.providerId == null
+          || tripData.providerId == ''
+          || bookingData.providerId == tripData.providerId
+        );
+    }
+
+    function musafirTripDocIsBookableForChannel(tripData, channel) {
+      return channel == 'office_walk_in'
+        || (
+          (!('isPublished' in tripData) || tripData.isPublished == true)
+          && (!('publicationStatus' in tripData) || tripData.publicationStatus == null || tripData.publicationStatus == '' || tripData.publicationStatus == 'published')
+          && (!('archivedAt' in tripData) || tripData.archivedAt == null || tripData.archivedAt == '')
+          && (!('orphanedProvider' in tripData) || tripData.orphanedProvider != true)
+        );
+    }
+
     function isMusafirCurrency(currency) {
       return currency in ['YER', 'SAR', 'USD'];
     }
 
     function isValidMusafirSeatCapacity(data) {
-      return data.seatsTotal is int
-        && data.seatsTotal >= 1
-        && data.seatsTotal <= 80
-        && data.seatsAvailable is int
+      return (
+          ('seatsTotal' in data && data.seatsTotal is number && data.seatsTotal >= 1 && data.seatsTotal <= 80)
+          || ('totalSeats' in data && data.totalSeats is number && data.totalSeats >= 1 && data.totalSeats <= 80)
+        )
+        && data.seatsAvailable is number
         && data.seatsAvailable >= 0
-        && data.seatsAvailable <= data.seatsTotal
+        && (!('seatsTotal' in data) || data.seatsAvailable <= data.seatsTotal)
+        && (!('totalSeats' in data) || data.seatsAvailable <= data.totalSeats)
         && data.seats is list
         && data.seats.size() <= 80
         && (data.seats.size() == 0 || data.seats[0] is map);
@@ -2974,18 +3010,22 @@ service cloud.firestore {
       return data.keys().hasAll([
           'id', 'ownerUid', 'providerId', 'originCityId', 'destinationCityId',
           'departureDate', 'departureTime', 'currency', 'seatPrice',
-          'seatsTotal', 'seatsAvailable', 'seats',
+          'seatsAvailable', 'seats',
           'allowFullCharter', 'supportsParcels', 'parcelCount',
           'isPublished', 'version', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'id', 'ownerUid', 'providerId', 'providerName',
-          'originCityId', 'destinationCityId', 'departureDate', 'departureTime',
-          'vehicleCategory', 'vehicleModelLabel', 'plateNumber', 'bookingModel',
-          'currency', 'seatPrice', 'fullCharterPrice', 'fullCharterBookingId',
-          'commissionRate', 'seatsTotal', 'seatsAvailable', 'seats',
-          'allowFullCharter', 'supportsParcels', 'parcelCount',
-          'paymentDeadlineMinutes', 'isPublished', 'version', 'createdAt', 'updatedAt'
+          'id', 'ownerUid', 'providerId', 'providerName', 'providerOwnerUid',
+          'originCityId', 'destinationCityId', 'stops', 'departureDate', 'departureTime',
+          'estimatedArrivalTime', 'estimatedDurationLabel', 'vehicleCategory', 'vehicleModelLabel',
+          'plateNumber', 'amenities', 'bookingModel', 'currency', 'seatPrice', 'fullCharterPrice',
+          'fullCharterBookingId', 'allowFullCharter', 'supportsParcels', 'parcelBasePrice',
+          'parcelPerKgPrice', 'maxParcelWeightKg', 'seatsTotal', 'totalSeats', 'seatsAvailable',
+          'seats', 'parcelCount', 'notes', 'tripScope', 'publicationStatus', 'requiredDocumentType',
+          'archivedAt', 'orphanedProvider', 'orphanedAt',
+          'commissionMode', 'commissionValue', 'commissionCurrency', 'commissionRate',
+          'paymentDeadlineMinutes', 'dataSource', 'cloudSyncStatus', 'provider', 'isPublished',
+          'version', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.id)
         && isValidId(data.ownerUid)
@@ -3005,12 +3045,14 @@ service cloud.firestore {
         && (!('fullCharterBookingId' in data) || data.fullCharterBookingId == null || isValidId(data.fullCharterBookingId))
         && (!('commissionRate' in data) || (data.commissionRate is number && data.commissionRate >= 0 && data.commissionRate <= 0.5))
         && (!('paymentDeadlineMinutes' in data) || data.paymentDeadlineMinutes == null || (data.paymentDeadlineMinutes is number && data.paymentDeadlineMinutes >= 5 && data.paymentDeadlineMinutes <= 10080))
+        && (!('orphanedProvider' in data) || data.orphanedProvider is bool)
+        && (!('orphanedAt' in data) || data.orphanedAt == null || data.orphanedAt == '' || (data.orphanedAt is string && data.orphanedAt.size() <= 40))
         && isValidMusafirSeatCapacity(data)
         && data.allowFullCharter is bool
         && data.supportsParcels is bool
-        && data.parcelCount is int && data.parcelCount >= 0 && data.parcelCount <= 1000
+        && data.parcelCount is number && data.parcelCount >= 0 && data.parcelCount <= 1000
         && data.isPublished is bool
-        && data.version is int && data.version >= 1
+        && data.version is number && data.version >= 1
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -3024,7 +3066,7 @@ service cloud.firestore {
         ])
         && f.keys().hasOnly([
           'subtotalAmount', 'currency', 'collectedBy',
-          'commissionRate', 'commissionMode', 'commissionValue',
+          'commissionRate', 'commissionMode', 'commissionValue', 'commissionCurrency',
           'commissionAmount', 'netProviderAmount', 'settlementStatus'
         ])
         && isMusafirCurrency(f.currency)
@@ -3032,6 +3074,7 @@ service cloud.firestore {
         && f.commissionRate is number && f.commissionRate >= 0 && f.commissionRate <= 0.5
         && (!('commissionMode' in f) || f.commissionMode in ['percentage', 'fixed_per_seat'])
         && (!('commissionValue' in f) || (f.commissionValue is number && f.commissionValue >= 0 && f.commissionValue <= 10000000))
+        && (!('commissionCurrency' in f) || isMusafirCurrency(f.commissionCurrency))
         && f.commissionAmount is number && f.commissionAmount >= 0 && f.commissionAmount <= f.subtotalAmount
         && f.netProviderAmount is number && f.netProviderAmount >= 0 && f.netProviderAmount <= f.subtotalAmount
         && (
@@ -3049,7 +3092,7 @@ service cloud.firestore {
     function isValidMusafirBooking(data) {
       return data.keys().hasAll([
           'tripId', 'providerOwnerUid', 'referenceCode', 'kind',
-          'customerType', 'channel', 'bookedByUserId', 'bookedByLabel',
+          'customerType', 'channel', 'bookedByUserId',
           'seatNumbers', 'financials', 'status', 'idempotencyKey',
           'createdAt', 'updatedAt'
         ])
@@ -3063,37 +3106,47 @@ service cloud.firestore {
           'transferReference', 'transferReceipt', 'transferSubmittedAt',
           'paymentConfirmedAt', 'paymentConfirmedBy', 'banksSnapshot',
           'rejectionReason', 'cancelledReason',
+          'archivedAt', 'archivedBy', 'isArchived', 'deletedAt',
+          'orphanedProvider', 'providerLifecycleStatus', 'orphanedAt', 'orphanedReason',
           'idempotencyKey', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.tripId)
-        && (!('providerId' in data) || data.providerId == null || isValidId(data.providerId))
+        && (!('providerId' in data) || data.providerId == null || data.providerId == '' || isValidId(data.providerId))
         && isValidId(data.providerOwnerUid)
-        && (!('passengerUid' in data) || data.passengerUid == null || isValidId(data.passengerUid))
+        && (!('passengerUid' in data) || data.passengerUid == null || data.passengerUid == '' || isValidId(data.passengerUid))
         && data.referenceCode is string && data.referenceCode.size() >= 4 && data.referenceCode.size() <= 32
         && data.kind in ['seat', 'full_vehicle', 'parcel']
         && data.customerType in ['app_user', 'guest_visitor', 'walk_in', 'corporate_client']
         && data.channel in ['app', 'office_walk_in']
         && isValidId(data.bookedByUserId)
-        && data.bookedByLabel is string && data.bookedByLabel.size() >= 1 && data.bookedByLabel.size() <= 120
+        && (!('bookedByLabel' in data) || data.bookedByLabel == null || (data.bookedByLabel is string && data.bookedByLabel.size() <= 120))
         && data.seatNumbers is list && data.seatNumbers.size() <= 80
         && (data.seatNumbers.size() == 0 || data.seatNumbers[0] is string)
         && (!('passenger' in data) || data.passenger == null || data.passenger is map)
         && (!('shipment' in data) || data.shipment == null || data.shipment is map)
         && (!('documents' in data) || data.documents == null || (data.documents is map && data.documents.keys().size() <= 4))
-        && (!('inquiryThreadId' in data) || data.inquiryThreadId == null || (data.inquiryThreadId is string && isValidId(data.inquiryThreadId)))
-        && (!('requiredDocumentType' in data) || data.requiredDocumentType == null || data.requiredDocumentType in ['none', 'id_card', 'passport', 'both'])
-        && (!('normalizedPhone' in data) || data.normalizedPhone == null || (data.normalizedPhone is string && data.normalizedPhone.size() <= 24 && data.normalizedPhone.matches('^\\+?[0-9]{6,20}$')))
-        && (!('paymentStatus' in data) || data.paymentStatus == null || data.paymentStatus in ['unpaid', 'awaiting_payment', 'submitted', 'confirmed', 'timed_out'])
+        && (!('inquiryThreadId' in data) || data.inquiryThreadId == null || data.inquiryThreadId == '' || (data.inquiryThreadId is string && isValidId(data.inquiryThreadId)))
+        && (!('requiredDocumentType' in data) || data.requiredDocumentType == null || data.requiredDocumentType == '' || data.requiredDocumentType in ['none', 'id_card', 'passport', 'both'])
+        && (!('normalizedPhone' in data) || data.normalizedPhone == null || data.normalizedPhone == '' || (data.normalizedPhone is string && data.normalizedPhone.size() <= 24 && data.normalizedPhone.matches('^\\+?[0-9]{6,20}$')))
+        && (!('paymentStatus' in data) || data.paymentStatus == null || data.paymentStatus == '' || data.paymentStatus in ['unpaid', 'awaiting_payment', 'submitted', 'confirmed', 'timed_out'])
         && (!('paymentDeadlineMinutes' in data) || data.paymentDeadlineMinutes == null || (data.paymentDeadlineMinutes is number && data.paymentDeadlineMinutes >= 1 && data.paymentDeadlineMinutes <= 10080))
-        && (!('paymentDeadlineAt' in data) || data.paymentDeadlineAt == null || (data.paymentDeadlineAt is string && data.paymentDeadlineAt.size() <= 40))
-        && (!('transferReference' in data) || data.transferReference == null || (data.transferReference is string && data.transferReference.size() <= 120))
+        && (!('paymentDeadlineAt' in data) || data.paymentDeadlineAt == null || data.paymentDeadlineAt == '' || (data.paymentDeadlineAt is string && data.paymentDeadlineAt.size() <= 40))
+        && (!('transferReference' in data) || data.transferReference == null || data.transferReference == '' || (data.transferReference is string && data.transferReference.size() <= 120))
         && (!('transferReceipt' in data) || data.transferReceipt == null || (data.transferReceipt is map && data.transferReceipt.keys().size() <= 14))
-        && (!('transferSubmittedAt' in data) || data.transferSubmittedAt == null || (data.transferSubmittedAt is string && data.transferSubmittedAt.size() <= 40))
-        && (!('paymentConfirmedAt' in data) || data.paymentConfirmedAt == null || (data.paymentConfirmedAt is string && data.paymentConfirmedAt.size() <= 40))
-        && (!('paymentConfirmedBy' in data) || data.paymentConfirmedBy == null || (data.paymentConfirmedBy is string && data.paymentConfirmedBy.size() <= 128))
+        && (!('transferSubmittedAt' in data) || data.transferSubmittedAt == null || data.transferSubmittedAt == '' || (data.transferSubmittedAt is string && data.transferSubmittedAt.size() <= 40))
+        && (!('paymentConfirmedAt' in data) || data.paymentConfirmedAt == null || data.paymentConfirmedAt == '' || (data.paymentConfirmedAt is string && data.paymentConfirmedAt.size() <= 40))
+        && (!('paymentConfirmedBy' in data) || data.paymentConfirmedBy == null || data.paymentConfirmedBy == '' || (data.paymentConfirmedBy is string && data.paymentConfirmedBy.size() <= 128))
         && (!('banksSnapshot' in data) || data.banksSnapshot == null || (data.banksSnapshot is list && data.banksSnapshot.size() <= 10))
-        && (!('rejectionReason' in data) || data.rejectionReason == null || (data.rejectionReason is string && data.rejectionReason.size() <= 300))
-        && (!('cancelledReason' in data) || data.cancelledReason == null || (data.cancelledReason is string && data.cancelledReason.size() <= 300))
+        && (!('rejectionReason' in data) || data.rejectionReason == null || data.rejectionReason == '' || (data.rejectionReason is string && data.rejectionReason.size() <= 300))
+        && (!('cancelledReason' in data) || data.cancelledReason == null || data.cancelledReason == '' || (data.cancelledReason is string && data.cancelledReason.size() <= 300))
+        && (!('archivedAt' in data) || data.archivedAt == null || data.archivedAt == '' || (data.archivedAt is string && data.archivedAt.size() <= 40))
+        && (!('archivedBy' in data) || data.archivedBy == null || data.archivedBy == '' || (data.archivedBy is string && data.archivedBy.size() <= 128))
+        && (!('isArchived' in data) || data.isArchived is bool)
+        && (!('deletedAt' in data) || data.deletedAt == null || data.deletedAt == '' || (data.deletedAt is string && data.deletedAt.size() <= 40))
+        && (!('orphanedProvider' in data) || data.orphanedProvider is bool)
+        && (!('providerLifecycleStatus' in data) || data.providerLifecycleStatus == null || data.providerLifecycleStatus == '' || data.providerLifecycleStatus in ['active', 'orphaned_provider'])
+        && (!('orphanedAt' in data) || data.orphanedAt == null || data.orphanedAt == '' || (data.orphanedAt is string && data.orphanedAt.size() <= 40))
+        && (!('orphanedReason' in data) || data.orphanedReason == null || data.orphanedReason == '' || (data.orphanedReason is string && data.orphanedReason.size() <= 300))
         && isValidMusafirFinancials(data.financials)
         && data.status in ['pending', 'requested', 'pending_negotiation', 'awaiting_payment', 'held', 'confirmed', 'rejected', 'cancelled', 'cancelled_payment_timeout']
         && data.idempotencyKey is string && data.idempotencyKey.size() >= 4 && data.idempotencyKey.size() <= 180
@@ -3116,6 +3169,8 @@ service cloud.firestore {
         && isValidId(data.actorUid)
         && data.action in [
           'booking_created', 'booking_accepted', 'booking_rejected', 'booking_cancelled',
+          'booking_archived', 'booking_deleted',
+          'provider_orphaned_records', 'orphaned_records_cleaned',
           'payment_transfer_submitted', 'payment_transfer_confirmed',
           'booking_cancelled_payment_timeout',
           'full_charter_locked', 'full_charter_unlocked',
@@ -3123,7 +3178,7 @@ service cloud.firestore {
           'settlement_updated', 'sync_conflict', 'sync_succeeded'
         ]
         && data.opType in [
-          'create_booking', 'cancel_booking', 'update_settlement',
+          'create_booking', 'cancel_booking', 'delete_booking', 'update_settlement',
           'accept_booking', 'submit_transfer', 'confirm_transfer', 'timeout_cancel'
         ]
         && (!('nextStatus' in data) || data.nextStatus in ['unsettled', 'settled', 'disputed'])
@@ -3155,26 +3210,32 @@ service cloud.firestore {
 
       allow update: if isValidId(tripId)
         && isVerifiedUser()
-        && isValidMusafirTrip(incoming())
         && incoming().id == existing().id
         && incoming().ownerUid == existing().ownerUid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          // Action A: Owner or Admin updates trip metadata / publication / pricing
-          isMusafirAdmin()
-          || isMusafirTripProviderOwner(existing())
           // Action B: Atomic runTransaction seat/charter/parcel lock by authenticated booking flow
-          || (
+          (
             incoming().diff(existing()).affectedKeys().hasOnly([
               'seats', 'seatsAvailable', 'fullCharterBookingId',
               'parcelCount', 'version', 'updatedAt'
             ])
-            && incoming().version == existing().version + 1
-            && incoming().seatsTotal == existing().seatsTotal
-            && incoming().seatsAvailable >= 0
-            && incoming().seatsAvailable <= existing().seatsTotal
-            && incoming().parcelCount >= 0
+            && (
+              (!('version' in existing()) && incoming().version == 1)
+              || incoming().version == existing().version + 1
+            )
+            && isValidMusafirSeatCapacity(incoming())
+            && (
+              isMusafirTripProviderOwner(existing())
+              || isMusafirAdmin()
+              || musafirTripDocIsBookableForChannel(existing(), 'app')
+            )
+          )
+          // Action A: Owner or Admin updates trip metadata / publication / pricing
+          || (
+            isValidMusafirTrip(incoming())
+            && (isMusafirTripProviderOwner(existing()) || isMusafirAdmin())
           )
         );
 
@@ -3203,26 +3264,37 @@ service cloud.firestore {
         && isValidMusafirBooking(incoming())
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && incoming().status in ['pending', 'requested', 'pending_negotiation', 'held', 'confirmed']
+        && incoming().status in ['pending', 'requested', 'pending_negotiation', 'awaiting_payment', 'held', 'confirmed']
         && incoming().financials.settlementStatus == 'unsettled'
-        && (!('passengerUid' in incoming()) || incoming().passengerUid == null || incoming().passengerUid == request.auth.uid)
-        && exists(/databases/$(database)/documents/musafirTrips/$(incoming().tripId))
-        && get(/databases/$(database)/documents/musafirTrips/$(incoming().tripId)).data.ownerUid == incoming().providerOwnerUid
+        && (!('paymentStatus' in incoming()) || incoming().paymentStatus == null || incoming().paymentStatus in ['unpaid', 'awaiting_payment'])
+        && (!('passengerUid' in incoming()) || incoming().passengerUid == null || incoming().passengerUid == '' || incoming().passengerUid == request.auth.uid)
         && (
-          !('providerId' in incoming())
-          || incoming().providerId == null
-          || !('providerId' in get(/databases/$(database)/documents/musafirTrips/$(incoming().tripId)).data)
-          || incoming().providerId == get(/databases/$(database)/documents/musafirTrips/$(incoming().tripId)).data.providerId
-          || (incoming().providerId is string && get(/databases/$(database)/documents/musafirTrips/$(incoming().tripId)).data.ownerUid == incoming().providerOwnerUid)
+          (
+            existsAfter(/databases/$(database)/documents/musafirTrips/$(incoming().tripId))
+            && musafirTripDocMatchesBooking(
+              getAfter(/databases/$(database)/documents/musafirTrips/$(incoming().tripId)).data,
+              incoming()
+            )
+            && musafirTripDocIsBookableForChannel(
+              getAfter(/databases/$(database)/documents/musafirTrips/$(incoming().tripId)).data,
+              incoming().channel
+            )
+          )
+          || (
+            exists(/databases/$(database)/documents/musafirTrips/$(incoming().tripId))
+            && musafirTripDocMatchesBooking(
+              get(/databases/$(database)/documents/musafirTrips/$(incoming().tripId)).data,
+              incoming()
+            )
+            && musafirTripDocIsBookableForChannel(
+              get(/databases/$(database)/documents/musafirTrips/$(incoming().tripId)).data,
+              incoming().channel
+            )
+          )
         )
         && (
-          isMusafirAdmin()
-          || (
+          (
             incoming().bookedByUserId == request.auth.uid
-            && (
-              !('commissionRate' in get(/databases/$(database)/documents/musafirTrips/$(incoming().tripId)).data)
-              || incoming().financials.commissionRate == get(/databases/$(database)/documents/musafirTrips/$(incoming().tripId)).data.commissionRate
-            )
             && (
               incoming().channel == 'app'
               || (
@@ -3231,6 +3303,7 @@ service cloud.firestore {
               )
             )
           )
+          || isMusafirAdmin()
         );
 
       allow update: if isValidId(bookingId)
@@ -3289,9 +3362,34 @@ service cloud.firestore {
               'transferReference', 'transferReceipt', 'transferSubmittedAt', 'paymentStatus', 'updatedAt'
             ])
           )
+          // Action E: Owning provider or admin archives/hides booking from active agency orders
+          || (
+            (existing().providerOwnerUid == request.auth.uid || isMusafirAdmin())
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'isArchived', 'archivedAt', 'archivedBy', 'updatedAt'
+            ])
+            && incoming().isArchived == true
+          )
+          // Action F: Admin marks orphaned_provider records after provider deletion without touching financials
+          || (
+            isMusafirAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'isArchived', 'archivedAt', 'archivedBy',
+              'orphanedProvider', 'providerLifecycleStatus', 'orphanedAt', 'orphanedReason',
+              'updatedAt'
+            ])
+            && incoming().providerLifecycleStatus == 'orphaned_provider'
+            && incoming().orphanedProvider == true
+          )
         );
 
-      allow delete: if false;
+      allow delete: if isValidId(bookingId)
+        && isVerifiedUser()
+        && (
+          existing().providerOwnerUid == request.auth.uid
+          || isMusafirAdmin()
+        )
+        && existing().financials.settlementStatus != 'settled';
     }
 
     // 3. Musafir Audit Logs (append-only; read strictly by admin or owning provider)
@@ -3308,8 +3406,22 @@ service cloud.firestore {
         && isValidMusafirAuditLog(incoming())
         && incoming().actorUid == request.auth.uid
         && incoming().createdAt == request.time
-        && exists(/databases/$(database)/documents/musafirTrips/$(incoming().tripId))
-        && get(/databases/$(database)/documents/musafirTrips/$(incoming().tripId)).data.ownerUid == incoming().providerOwnerUid;
+        && (
+          (
+            existsAfter(/databases/$(database)/documents/musafirTrips/$(incoming().tripId))
+            && musafirTripDocMatchesOwner(
+              getAfter(/databases/$(database)/documents/musafirTrips/$(incoming().tripId)).data,
+              incoming().providerOwnerUid
+            )
+          )
+          || (
+            exists(/databases/$(database)/documents/musafirTrips/$(incoming().tripId))
+            && musafirTripDocMatchesOwner(
+              get(/databases/$(database)/documents/musafirTrips/$(incoming().tripId)).data,
+              incoming().providerOwnerUid
+            )
+          )
+        );
 
       allow update, delete: if false;
     }
